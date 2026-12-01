@@ -723,7 +723,7 @@ pub struct BranchArgs {
     /// As Claude Code's `WorktreeCreate` hook (`worktree-create`): its
     /// worktree a workspace of branch `worktree-<name>`, the path printed; a
     /// git worktree in a repository not used with gitfold. See
-    /// skills/gitfold/SKILL.md.
+    /// plugins/gitfold/skills/gitfold/SKILL.md.
     #[arg(long, value_enum, value_name = "EVENT", exclusive = true)]
     pub claude_hook: Option<CreateHook>,
 }
@@ -752,7 +752,7 @@ pub struct TrackReadsArgs {
     /// As Claude Code's `PreToolUse` hook on Read and Bash (`pre-tool-use`):
     /// records the files they read in a tracked workspace, which gitfold
     /// can't see when the kernel serves them from its cache. See
-    /// skills/gitfold/SKILL.md.
+    /// plugins/gitfold/skills/gitfold/SKILL.md.
     #[arg(long, value_enum, value_name = "EVENT", exclusive = true)]
     pub claude_hook: Option<ReadsHook>,
 }

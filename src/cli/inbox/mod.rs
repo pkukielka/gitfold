@@ -406,7 +406,7 @@ pub struct InboxArgs {
     /// Hand them to a Claude Code hook: `user-prompt-submit` (as context),
     /// `post-tool-use` (as `additionalContext`), or `rewake` (an async
     /// `Stop` hook with `asyncRewake`: waits for one, then wakes the idle
-    /// session). See skills/gitfold/SKILL.md.
+    /// session). See plugins/gitfold/skills/gitfold/SKILL.md.
     #[arg(long, value_enum, value_name = "EVENT", conflicts_with = "peek")]
     pub claude_hook: Option<Hook>,
 }

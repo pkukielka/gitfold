@@ -5,8 +5,13 @@
   "plugins": [
     {
       "name": "gitfold",
-      "source": "./",
-      "description": "The gitfold skill, Claude Code worktrees as gitfold workspaces, inbox messages delivered into the session, read tracking for overlaps, and following a parent branch at turn start"
+      "source": "./plugins/gitfold",
+      "description": "The gitfold skill, Claude Code worktrees as gitfold workspaces, inbox messages and conflict notices delivered into the session, read tracking for overlaps, and following a parent branch at turn start"
+    },
+    {
+      "name": "gitfold-core",
+      "source": "./plugins/gitfold-core",
+      "description": "gitfold without messages and conflict notices delivered into the session, or read tracking: the gitfold skill, Claude Code worktrees as gitfold workspaces, and following a parent branch at turn start"
     }
   ]
 }

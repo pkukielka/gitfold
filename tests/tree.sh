@@ -590,6 +590,14 @@ touch -d '2 hours ago' "$AGENTS/s1"; : >"$AGENTS/old"; touch -d '2 hours ago' "$
 hook post-tool-use inbox '"session_id":"s1"' >/dev/null
 check "a tool call refreshes it" test -n "$(find "$AGENTS/s1" -mmin -1)"
 check "  expired ones go" test ! -e "$AGENTS/old"
+# The same by `parent --claude-hook post-tool-use`, the gitfold-core
+# plugin's hook (it has no inbox hooks): presence only.
+hook post-tool-use parent '"session_id":"s1","agent_id":"a2"' >/dev/null
+eq "parent's post-tool-use: a subagent present" "a2" "$(cat "$AGENTS/a2")"
+touch -d '2 hours ago' "$AGENTS/s1"
+hook post-tool-use parent '"session_id":"s1"' >/dev/null
+check "  the session's tool call refreshes it" test -n "$(find "$AGENTS/s1" -mmin -1)"
+hook subagent-stop parent '"session_id":"s1","agent_id":"a2"' >/dev/null
 hook session-end parent '"session_id":"other"' >/dev/null
 check "another session's end: stays" test -e "$AGENTS/s1"
 hook session-end parent '"session_id":"s1"' >/dev/null

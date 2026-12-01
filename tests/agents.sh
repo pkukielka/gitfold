@@ -306,16 +306,32 @@ eq "  where no mount was recorded: refused, nothing made" "1  yes no" "$rc $out 
 }
 
 the_plugins_launcher() {
-L=$(realpath "$(dirname "$0")/../bin/gitfold")
+L=$(realpath "$(dirname "$0")/../plugins/gitfold/bin/gitfold")
+P=$(realpath "$(dirname "$0")/../plugins")
+eq "both plugins run the same launcher" "same" "$(cmp -s "$P/gitfold/bin/gitfold" "$P/gitfold-core/bin/gitfold" && echo same)"
+cargo_v=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$P/../Cargo.toml" | head -n 1)
+plugin_v() { cat "$P/$1/VERSION"; }
+eq "both plugins' versions are Cargo.toml's (the release they download)" \
+    "$cargo_v $cargo_v" "$(plugin_v gitfold) $(plugin_v gitfold-core)"
+# The core skill is the full one without messages, notices, overlaps and read
+# tracking: the sections without those must stay the same in both.
+section_of() { awk -v h="## $2" '$0 == h { on = 1; print; next } on && /^## / { exit } on' "$P/$1/skills/gitfold/SKILL.md"; }
+differ=
+for s in "In a workspace" "In a snapshot" "The task folder" \
+    "Getting gitfold, and mounting a repository" "Starting work" "When something fails"; do
+    [ -n "$(section_of gitfold "$s")" ] && [ "$(section_of gitfold "$s")" = "$(section_of gitfold-core "$s")" ] || differ+="$s; "
+done
+eq "both skills' shared sections the same" "" "$differ"
 export XDG_DATA_HOME=$T/data
 nogf=$(echo "$PATH" | tr ':' '\n' | while read -r d; do [ -x "$d/gitfold" ] || printf '%s:' "$d"; done)
 want=$("$REAL_BIN" --version)
 mkdir "$T/pbin"; ln -s "$REAL_BIN" "$T/pbin/gitfold"
 eq "a gitfold on PATH" "$want" "$(PATH=$T/pbin:$nogf "$L" --version 2>&1)"
 eq "GITFOLD_BIN first" "$want" "$(GITFOLD_BIN=$REAL_BIN PATH=$nogf "$L" --version 2>&1)"
-mkdir -p "$T/l2/bin"; cp "$L" "$T/l2/bin/"; cp "$(dirname "$L")/../Cargo.toml" "$T/l2/"
+mkdir -p "$T/l2/bin"; cp "$L" "$T/l2/bin/"
+cp "$(dirname "$L")/../VERSION" "$T/l2/"
 eq "another launcher on PATH: skipped by both, not run in turn" "$want" "$(PATH=$T/l2/bin:$(dirname "$L"):$T/pbin:$nogf timeout 10 "$L" --version 2>&1)"
-v=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$(dirname "$L")/../Cargo.toml" | head -n 1)
+v=$(plugin_v gitfold)
 case "$(uname -m)" in aarch64 | arm64) a=aarch64 ;; *) a=x86_64 ;; esac
 mkdir -p "$T/rel/v$v"; cp "$REAL_BIN" "$T/rel/v$v/gitfold-$a-linux"
 (cd "$T/rel/v$v" && sha256sum "gitfold-$a-linux" >SHA256SUMS)

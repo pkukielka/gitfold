@@ -1,7 +1,7 @@
 #!/bin/sh
 # gitfold for the Claude Code plugin: its hooks run this, and Claude Code puts
 # this directory on its sessions' PATH. It runs $GITFOLD_BIN, else a gitfold
-# on PATH, else the release of this plugin's version (Cargo.toml), downloaded
+# on PATH, else the release of this plugin's version (its VERSION), downloaded
 # once to ~/.local/share/gitfold/bin from GitHub ($GITFOLD_RELEASE_URL: a
 # mirror, or tests), checked against SHA256SUMS and tried once. Without one,
 # `without` below. Every hook runs it: one subprocess (uname) at most on the
@@ -35,14 +35,11 @@ on_path() {
 # retried after a day, not on every hook.
 release() {
     IFS=' '
+    # The plugin's own VERSION file: only its directory is installed (kept
+    # equal to Cargo.toml's version by tests/agents.sh). Not plugin.json's
+    # `version`, which would hold Claude Code's updates back between releases.
     version=
-    while read -r key eq value; do
-        if [ "$key" = version ] && [ "$eq" = = ]; then
-            version=${value#\"}
-            version=${version%\"}
-            break
-        fi
-    done <"$here/../Cargo.toml"
+    read -r version <"$here/../VERSION" || version=
     case $(uname -sm) in
         "Linux x86_64") arch=x86_64 ;;
         "Linux aarch64" | "Linux arm64") arch=aarch64 ;;

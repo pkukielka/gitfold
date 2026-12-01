@@ -1,0 +1,20 @@
+{
+  "description": "gitfold: worktrees as workspaces where the repository is mounted (a git worktree where it isn't used with gitfold); an agent's presence in its workspace (each session, turn and tool call), and its branch taking its parent's new commits at each turn start. bin/gitfold runs gitfold: one on PATH, or the release, downloaded.",
+  "hooks": {
+    "WorktreeCreate": [{ "hooks": [{ "type": "command",
+      "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/gitfold\" branch --claude-hook worktree-create" }] }],
+    "WorktreeRemove": [{ "hooks": [{ "type": "command",
+      "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/gitfold\" remove --claude-hook worktree-remove" }] }],
+    "SessionStart": [{ "hooks": [{ "type": "command",
+      "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/gitfold\" parent --claude-hook session-start" }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command",
+      "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/gitfold\" parent --claude-hook session-end" }] }],
+    "SubagentStop": [{ "hooks": [{ "type": "command",
+      "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/gitfold\" parent --claude-hook subagent-stop" }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command",
+      "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/gitfold\" parent --claude-hook user-prompt-submit",
+      "timeout": 600 }] }],
+    "PostToolUse": [{ "matcher": "*", "hooks": [{ "type": "command",
+      "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/gitfold\" parent --claude-hook post-tool-use" }] }]
+  }
+}
