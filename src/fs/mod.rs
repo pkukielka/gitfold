@@ -68,6 +68,16 @@ use views::{ViewDir, Views};
 use workspace::{Obj, Workspace};
 pub use workspaces::Workspaces;
 
+/// For tests (`GITFOLD_TEST_HANG`): a name in the mount root whose lookup is
+/// never answered, as a request thread stuck behind a lock would leave it;
+/// with `GITFOLD_TEST_HANG_SELF` the daemon looks it up itself too
+/// (`daemon::serve`).
+pub fn test_hang() -> Option<&'static OsStr> {
+    static HANG: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+    HANG.get_or_init(|| std::env::var_os("GITFOLD_TEST_HANG"))
+        .as_deref()
+}
+
 /// Snapshots never change, workspaces change only through this file system
 /// (which the kernel sees), and views tell the kernel what changed
 /// (`views::watch`): let the kernel cache them "forever". The root and
@@ -291,6 +301,13 @@ impl Filesystem for GitFold {
         let _serving = view.as_deref().map(ViewDir::serving);
         let names_dir = self.is_names_dir(parent.0);
         let names_before = names_dir.then(|| self.name_count());
+        if parent.0 == inode::ROOT && test_hang().is_some_and(|hang| name == hang) {
+            // Never answered: the request thread stays here until the process
+            // exits.
+            loop {
+                std::thread::park();
+            }
+        }
         let result = self.lookup_attr(parent, name.as_bytes());
         // The lookup opened a snapshot or workspace: listings of names changed.
         // Told before replying, so the caller's next listing shows the name.

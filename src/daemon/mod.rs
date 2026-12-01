@@ -14,7 +14,6 @@ use std::fs;
 use std::io::ErrorKind;
 use std::io::Read;
 use std::os::fd::FromRawFd;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -128,7 +127,7 @@ pub fn unmount_on_signal(mountpoint: PathBuf) {
                 // A closing terminal often sends SIGHUP twice; only an explicit
                 // second signal skips the clean exit.
                 if sig != libc::SIGHUP {
-                    std::process::exit(128 + sig);
+                    exit(128 + sig);
                 }
                 continue;
             }
@@ -142,7 +141,7 @@ pub fn unmount_on_signal(mountpoint: PathBuf) {
                     warn!("mount is busy; detached it (signal again to exit now)")
                 }
                 // Nothing mounted yet (still opening the repository): just exit.
-                Err(_) if !is_mounted(&mountpoint) => std::process::exit(128 + sig),
+                Err(_) if !is_mounted(&mountpoint) => exit(128 + sig),
                 Err(e) => warn!("{e:#}"),
             }
         }
@@ -245,9 +244,100 @@ pub fn is_stale(path: &Path) -> bool {
 /// Whether something is mounted at `path` (it is on another device than its
 /// parent).
 pub fn is_mounted(path: &Path) -> bool {
-    let dev = |p: &Path| fs::metadata(p).map(|m| m.dev());
-    match (dev(path), path.parent().map(dev)) {
+    match (device(path), path.parent().map(device)) {
         (Ok(d), Some(Ok(parent))) => d != parent,
         _ => false,
+    }
+}
+
+/// The device of `path` (as `MetadataExt::dev` gives it), without asking a
+/// FUSE daemon: `AT_STATX_DONT_SYNC` has the kernel answer from what it has
+/// (the device is the superblock's anyway). The daemon must never wait on its
+/// own mount: a request of one of its threads that it doesn't answer (it is
+/// exiting, or every request thread is busy) blocks that thread for good, even
+/// to SIGKILL, and with it the whole process, which keeps the repository
+/// lock.
+pub fn device(path: &Path) -> std::io::Result<u64> {
+    let (major, minor) = statx_device(path)?;
+    Ok(libc::makedev(major, minor))
+}
+
+/// `path`'s device, major and minor, asked as `device` does.
+fn statx_device(path: &Path) -> std::io::Result<(u32, u32)> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let mut st = std::mem::MaybeUninit::<libc::statx>::uninit();
+    // SAFETY: a valid C string, and a buffer statx fills. No mask: the device
+    // is always filled in.
+    let rc = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::AT_STATX_DONT_SYNC,
+            0,
+            st.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: filled by a successful statx.
+    let st = unsafe { st.assume_init() };
+    Ok((st.stx_dev_major, st.stx_dev_minor))
+}
+
+/// The `abort` file of the FUSE connection this daemon serves, opened once
+/// mounted (see `exit`). Kept open, it stays this connection's: once the
+/// connection is gone, writing it does nothing, even if another mount has
+/// taken its number (fusectl detaches the open file from the connection).
+static ABORT: std::sync::OnceLock<fs::File> = std::sync::OnceLock::new();
+
+/// Set once `exit` started: the main thread mustn't exit meanwhile, with
+/// another code (`exiting`).
+static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Opens the abort file of the mount at `mountpoint`, just made (see `exit`):
+/// `/sys/fs/fuse/connections/<N>`, N the kernel's encoding of the mount's
+/// device. The connection's owner can write it.
+pub fn serving(mountpoint: &Path) {
+    let opened = statx_device(mountpoint).and_then(|(major, minor)| {
+        let id = (u64::from(major) << 20) | u64::from(minor);
+        let abort = format!("/sys/fs/fuse/connections/{id}/abort");
+        fs::OpenOptions::new().write(true).open(abort)
+    });
+    match opened {
+        Ok(file) => _ = ABORT.set(file),
+        Err(e) => warn!("no abort of the FUSE connection on exit (fusectl): {e}"),
+    }
+}
+
+/// Exits the daemon with `code`, aborting its FUSE connection first: a
+/// request one of its own threads made to the mount would otherwise never be
+/// answered, that thread never exits, and neither does the process (a
+/// `<defunct>` gitfold, holding the repository lock). Aborting fails every
+/// request in flight, as the connection's end would anyway.
+pub fn exit(code: i32) -> ! {
+    EXITING.store(true, Ordering::SeqCst);
+    abort();
+    std::process::exit(code)
+}
+
+/// Aborts the daemon's FUSE connection, if it still has one (see `exit`),
+/// for a daemon about to exit.
+pub fn abort() {
+    if let Some(mut abort) = ABORT.get() {
+        use std::io::Write;
+        if let Err(e) = abort.write_all(b"1") {
+            warn!("aborting the FUSE connection: {e}");
+        }
+    }
+}
+
+/// For the main thread once the session ended: if that was `exit` aborting
+/// the connection, waits for it to finish, rather than exiting first (with
+/// success).
+pub fn exiting() {
+    while EXITING.load(Ordering::SeqCst) {
+        std::thread::park();
     }
 }

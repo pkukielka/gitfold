@@ -9,7 +9,6 @@ use std::fs;
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -428,7 +427,7 @@ const RESUME_AFTER: Duration = Duration::from_secs(60);
 pub fn stop_for_unmount(mountpoint: PathBuf) {
     // This mount, by device: one mounted at the same path later (after a lazy
     // unmount detached this one) has another, as does the bare directory.
-    let device = |path: &Path| fs::metadata(path).map(|m| m.dev()).ok();
+    let device = |path: &Path| crate::daemon::device(path).ok();
     let ours = device(&mountpoint);
     let stop = stop_all();
     let after = std::env::var("GITFOLD_PREWARM_RESUME_SECS")
