@@ -274,6 +274,10 @@ the same with each workspace's uncommitted work.
 
 - `Transport endpoint is not connected`: the mount's daemon is gone. Run
   `gitfold unmount <MOUNTPOINT>`, then `gitfold mount <REPO> <MOUNTPOINT>`.
+- `gitfold mount` says the repository is already mounted, but nothing is: an
+  old daemon's threads are stuck on its FUSE connection, holding the lock.
+  Tell the user; the guide has the fix (aborting the connection):
+  https://github.com/pkukielka/gitfold/blob/main/docs/guide.md#when-something-goes-wrong
 - `EBUSY` opening a workspace: its branch is checked out elsewhere, or being
   removed or copied. Wait and retry, or use another branch.
 - `gitfold version <MOUNTPOINT>` exits 3 if the mount runs a different build

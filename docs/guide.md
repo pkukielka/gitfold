@@ -524,6 +524,25 @@ unmounted /home/you/mnt/shop
 $ gitfold mount ~/src/shop ~/mnt/shop
 ```
 
+**`... is already mounted`, but nothing is.** An old daemon still holds the
+repository's lock: its mount is gone, but some of its threads are stuck on
+their FUSE connection and can't be killed (`ps` may list it as `gitfold
+<defunct>`). First make sure no `gitfold remove` or `prune` is running, and
+that no container or sandbox has the repository mounted where your shell
+can't see it. Then abort that connection; you own it, so no root is needed.
+Each connection in `/sys/fs/fuse/connections/` is named N after its mount's
+device, `0:N` in `/proc/self/mountinfo`; the stale one is the connection no
+mount lists:
+
+```
+$ gitfold mount ~/src/shop ~/mnt/shop
+Error: /home/you/src/shop/.git is already mounted (or a `gitfold remove`/`prune` of it is running); a repository can be mounted only once at a time
+$ for n in $(ls /sys/fs/fuse/connections); do grep -q " 0:$n " /proc/self/mountinfo || echo $n; done
+71
+$ echo 1 > /sys/fs/fuse/connections/71/abort
+$ gitfold mount ~/src/shop ~/mnt/shop
+```
+
 **A folder you expected isn't there.** The mount root lists only what has
 been opened, so `ls ~/mnt/shop` starts empty: open folders by name.
 Workspaces open existing local branches only (create one with `gitfold
