@@ -15,6 +15,10 @@
 #   and PARALLEL=1 runs them all at once (the output kept in order); it is
 #   an error if no section matches, unless SECTIONS_RUN_FILE is set: then
 #   their number is written there (tests/run.sh checks across suites).
+# - A section still running after SECTION_TIMEOUT seconds (default 300;
+#   the slowest takes ~30 s) fails, showing what its processes wait on, and
+#   is killed (`watchdog`): a hang fails the run instead of holding it up.
+#   SECTION_TIMES=<file> appends each section's seconds and name there.
 
 exec </dev/null
 ROOT=$(mktemp -d "/tmp/gf-$NAME.XXXXXX")
@@ -67,6 +71,39 @@ unmount_below() {
         while read -r m; do fusermount3 -u -z "$m" 2>/dev/null; done
 }
 
+# Fails section $2 (subshell $1) once it ran SECTION_TIMEOUT seconds (default
+# 300), so a hung test fails instead of holding up the run: shows what its
+# processes wait on, aborts the FUSE connections of its mounts (a request to
+# one can't be killed otherwise) and kills them, by PID.
+watchdog() {
+    local limit=${SECTION_TIMEOUT:-300} ticks=0
+    while kill -0 "$1" 2>/dev/null; do
+        if [ "$ticks" -ge $((limit * 2)) ]; then
+            : >"$T/.timed-out"
+            fail "$2: still running after $limit s (SECTION_TIMEOUT); killed. Its processes:"
+            local pids
+            pids=$(descendants "$1")
+            ps -o pid,stat,wchan:30,args -p "$(echo "$1" $pids | tr ' ' ,)" | sed 's/^/     /'
+            abort_below "$T"
+            kill -9 $pids "$1" 2>/dev/null
+            return
+        fi
+        sleep 0.5
+        ticks=$((ticks + 1))
+    done
+}
+descendants() { # of process $1, each on a line
+    local child
+    for child in $(ps -o pid= --ppid "$1"); do echo "$child"; descendants "$child"; done
+}
+# Aborts the FUSE connections of the mounts below directory $1 (fusectl).
+abort_below() {
+    awk -v d="$1/" 'index($5, d) == 1 { split($3, dev, ":"); print dev[2] }' /proc/self/mountinfo |
+        while read -r n; do
+            { echo 1 >"/sys/fs/fuse/connections/$n/abort"; } 2>/dev/null
+        done
+}
+
 # Runs function $2 as section $1, unless SECTION is set and $1 doesn't contain
 # it: in a subshell, with T, REPO, MNT and LOG of its own and the suite's
 # `fixture` run first, and whatever it mounted unmounted after, so sections
@@ -96,8 +133,17 @@ run_section() {
         echo "== $1"
         # Passing means reaching the end: a section's last command may well
         # be a `wait` for a daemon that exits non-zero.
-        ( fixture || { echo "the fixture failed"; exit 1; }; "$2"; exit 0 ) ||
-            fail "$1: the section ended early (exit $?)"
+        ( fixture || { echo "the fixture failed"; exit 1; }; "$2"; exit 0 ) &
+        local body=$! started=$SECONDS
+        watchdog "$body" "$1" &
+        local dog=$!
+        # Killed by the watchdog: failed there already.
+        wait "$body" 2>/dev/null
+        local rc=$?
+        [ "$rc" = 0 ] || [ -e "$T/.timed-out" ] || fail "$1: the section ended early (exit $rc)"
+        kill "$dog" 2>/dev/null
+        wait "$dog" 2>/dev/null
+        [ -z "${SECTION_TIMES:-}" ] || echo "$((SECONDS - started)) $1" >>"$SECTION_TIMES"
     )
 }
 
