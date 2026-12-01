@@ -250,6 +250,63 @@ check "a workspace opened afterwards is walked" grep -q "prewarm done for $MNT/r
 check "unmount" "$BIN" unmount "$MNT"
 }
 
+# The FUSE connection of the mount at $MNT, and waiting until it has $1
+# requests in flight; aborting it (what the guide tells users to do).
+connection() { mountpoint -d "$MNT" | cut -d : -f 2; }
+in_flight() {
+    for _ in $(seq 100); do
+        [ "$(cat "/sys/fs/fuse/connections/$conn/waiting")" -ge "$1" ] && return
+        sleep 0.05
+    done
+    return 1
+}
+abort_connection() { { echo 1 >"/sys/fs/fuse/connections/$conn/abort"; } 2>/dev/null; }
+# Without fusectl a stuck daemon can be neither freed nor killed: such a
+# test would hang the run, so it is skipped.
+fusectl() { mountpoint -q /sys/fs/fuse/connections || { echo "skip: fusectl isn't mounted"; false; }; }
+
+a_daemon_stuck_on_its_own_mount_still_ex() {
+fusectl || return 0
+GITFOLD_TEST_HANG=.hang GITFOLD_TEST_HANG_SELF=1 mount_fs
+conn=$(connection)
+check "the daemon's own request is in flight, never answered" in_flight 1
+kill -TERM $PID
+for _ in $(seq 100); do grep -q "detached it" "$LOG" && break; sleep 0.05; done
+check "busy with it: the first signal detaches the mount" grep -q "detached it" "$LOG"
+kill -TERM $PID
+for _ in $(seq 100); do flock -n "$REPO/.git" true && break; sleep 0.05; done
+check "the second ends the daemon: the repository lock is free" flock -n "$REPO/.git" true
+# Had it stayed stuck: freed as the guide says, for what follows.
+abort_connection
+wait $PID 2>/dev/null; rc=$?
+eq "exiting with the second signal's code, not success" 143 "$rc"
+mount_fs
+check "and it mounts again" mountpoint -q "$MNT"
+unmount_fs
+}
+
+the_daemon_doesn_t_wait_on_its_own_mount() {
+fusectl || return 0
+R branch hw
+GITFOLD_TEST_HANG=.hang mount_fs --threads 1 --prewarm none
+conn=$(connection)
+# Opening it changes the root's names: its attributes are asked for again.
+ls "$MNT/hw" >/dev/null
+stat "$MNT/.hang" >/dev/null 2>&1 &
+hang=$!
+check "the only request thread is taken" in_flight 1
+timeout 20 "$BIN" unmount "$MNT" >/dev/null 2>&1 &
+un=$!
+for _ in $(seq 100); do grep -q "prewarm stopped for the unmount" "$LOG" && break; sleep 0.05; done
+check "stopping prewarm for an unmount doesn't wait on the mount" \
+    grep -q "prewarm stopped for the unmount" "$LOG"
+abort_connection
+# Its request thread stays in the hook, so it never ends by itself; with
+# the connection aborted nothing in it waits on the mount: killed.
+kill -KILL $PID
+wait $un $hang $PID 2>/dev/null
+}
+
 c_for_mount_relative_paths_from_there() {
 (cd "$T" && "$BIN" -C repo mount . ../mnt >/dev/null 2>&1)
 check "mounted in the background through -C" mountpoint -q "$MNT"
@@ -304,6 +361,8 @@ section "prewarm: walks, per-workspace modes, an interrupted unmount" prewarm_st
 section "unmount of a stopped daemon" unmount_of_a_stopped_daemon
 section "version" version
 section "an unmount that fails lets prewarm resume" an_unmount_that_fails_lets_prewarm_resum
+section "a daemon stuck on its own mount still exits" a_daemon_stuck_on_its_own_mount_still_ex
+section "the daemon doesn't wait on its own mount" the_daemon_doesn_t_wait_on_its_own_mount
 section "-C for mount: relative paths from there" c_for_mount_relative_paths_from_there
 section "the commit-graph kept current" the_commit_graph_kept_current
 finish

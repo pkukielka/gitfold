@@ -100,6 +100,7 @@ pub fn run(options: Options) -> Result<()> {
     let following = fs.workspaces();
     let mounted = mountpoint.clone();
     let session = fuser::Session::new(fs, &mountpoint, &config)?;
+    super::serving(&mountpoint);
     // Mounted: where and how commands mount it again (`cli::mount::mount_again`).
     if let Some(flags) = &flags
         && let Err(e) = crate::settings::set_mountpoint(&common_dir, &mountpoint, flags)
@@ -136,6 +137,22 @@ pub fn run(options: Options) -> Result<()> {
     // Once mounted: a move runs git through the mount.
     follow::spawn(common_dir.clone(), following);
     commit_graph::spawn(common_dir.clone());
-    session.run()?;
-    Ok(())
+    if let Some(name) = crate::fs::test_hang()
+        && std::env::var_os("GITFOLD_TEST_HANG_SELF").is_some()
+    {
+        // For tests: a request of the daemon's own that is never answered
+        // (see `fs::test_hang`), as one stuck at exit would be: `exit` must
+        // still end the process.
+        let path = mountpoint.join(name);
+        std::thread::spawn(move || std::fs::metadata(path));
+    }
+    let served = session.run();
+    // Ended by `exit` (a second signal): it exits now, with its own code,
+    // cutting short what is left here.
+    super::exiting();
+    if served.is_err() {
+        // The connection may still be there: aborted before exiting.
+        super::abort();
+    }
+    Ok(served?)
 }

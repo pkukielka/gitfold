@@ -26,19 +26,18 @@ impl std::fmt::Display for User {
 /// their paths no longer resolve to the mount point. Nothing below the mount
 /// point is looked up through the mount.
 pub fn users(mountpoint: &Path, path: &Path) -> Vec<User> {
-    // Only needed (and only stat-ed: through the mount) for links to the
-    // mount point itself, never for a path below it.
+    // Only needed for links to the mount point itself, never for a path below
+    // it.
     let mount_dev = std::cell::OnceCell::new();
     // A link to the mount point itself may be the directory under the mount
-    // (entered before mounting): the device tells. Stat-ing it goes through
-    // the mount root, which the daemon still serves.
+    // (entered before mounting): the device tells, asked without a request to
+    // the mount (the daemon runs this too: see `daemon::device`).
     let in_mount = |link: &Path| {
         fs::read_link(link).is_ok_and(|p| {
             p.starts_with(path)
                 && (p != mountpoint || {
-                    let dev =
-                        mount_dev.get_or_init(|| fs::metadata(mountpoint).map(|m| m.dev()).ok());
-                    fs::metadata(link).is_ok_and(|m| Some(m.dev()) == *dev)
+                    let dev = mount_dev.get_or_init(|| crate::daemon::device(mountpoint).ok());
+                    crate::daemon::device(link).is_ok_and(|d| Some(d) == *dev)
                 })
         })
     };
