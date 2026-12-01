@@ -1,0 +1,8 @@
+{
+  "name": "gitfold-core",
+  "description": "gitfold without messages and conflict notices delivered into the session, or read tracking: the gitfold skill, Claude Code worktrees as gitfold workspaces, and following a parent branch at turn start",
+  "author": { "name": "Piotr Kukielka" },
+  "homepage": "https://github.com/pkukielka/gitfold",
+  "repository": "https://github.com/pkukielka/gitfold",
+  "license": "MIT OR Apache-2.0"
+}

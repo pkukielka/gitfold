@@ -178,7 +178,7 @@ Then, per request (`fs/workspace/`):
 | `src/cli/claude/parent.rs` | its presence and turn-start hooks (`parent --claude-hook`): an agent present in its workspace, its branch following at its turn start |
 | `src/cli/claude/reads.rs` | its `PreToolUse` hook (`track-reads --claude-hook`): the files its Read tool and Bash commands read, sent to the mount's daemon |
 | `src/shell.rs` | what a shell command reads: the files simple viewers and `<` name, from its syntax tree (`rable`) |
-| `bin/gitfold`, `hooks/hooks.json`, `.claude-plugin/` | the Claude Code plugin (with `skills/`): its hooks, and the launcher they run, which uses a gitfold on `PATH` or downloads the release |
+| `plugins/gitfold/`, `plugins/gitfold-core/`, `.claude-plugin/marketplace.json` | the Claude Code plugins, each with its skill, its hooks (gitfold's also deliver messages and conflict notices, and track reads) and the launcher they run (`bin/gitfold`, the same in both), which uses a gitfold on `PATH` or downloads the release of its plugin's `VERSION` |
 | `.github/workflows/release.yml` | on a version tag, the Linux release binaries (glibc 2.28) the launcher downloads |
 | `src/cli/inbox/mod.rs` | `inbox` (and its Claude Code hook outputs) and `send` |
 | `src/cli/inbox/message.rs` | the message format: listing, taking and parsing message files |
@@ -193,7 +193,7 @@ Then, per request (`fs/workspace/`):
 | `tests/manage.sh` | end-to-end test of branch and its forks, list, changes, remove and prune |
 | `tests/status.sh` | end-to-end test of what a workspace's status sees: deletions, half-way git operations, ignore rules, modes, nested repositories, the index's cache tree |
 | `tests/mount.sh` | end-to-end test of mount and unmount, version, names that appear later, many packs, prewarm |
-| `tests/agents.sh` | end-to-end test of overlaps, the task folder, inbox, send, watch, the Claude Code worktree hooks and the plugin's launcher |
+| `tests/agents.sh` | end-to-end test of overlaps, the task folder, inbox, send, watch, the Claude Code worktree hooks and the plugins' launchers |
 | `tests/tree.sh` | end-to-end test of branches built on branches: `parent` and `branch --parent` (the root and name rules), moves, pushed commits, crashes, landing, following at turn start and by the daemon, the tree in `list` |
 | `tests/from.sh` | end-to-end test of `branch` with several `--from` (compared with git's own merge), with `-w`, mounting again |
 | `tests/views.sh` | end-to-end test of `@committed` and `@live`: members, conflicts, refreshing, resting, the reserved names; the conflict notices |

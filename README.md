@@ -50,7 +50,7 @@ own branch and every reviewer any revision, side by side, without
 
 Needs Linux with FUSE 3 (kernel 5.1+) and git; no root. For containers, other
 libcs and NixOS, see [Requirements](#requirements). Use it by hand, or through
-the Claude Code plugin, which gives each `claude -w` session its own workspace.
+a Claude Code plugin, which gives each `claude -w` session its own workspace.
 The [user guide](docs/guide.md) then walks through the situations where it
 pays off.
 
@@ -59,7 +59,7 @@ pays off.
 1. **Install**: download `gitfold-x86_64-linux` (or `-aarch64-`; glibc 2.28 or
    newer) from the [releases](https://github.com/pkukielka/gitfold/releases),
    check it against `SHA256SUMS`, and put it on `PATH` as `gitfold`. Or build
-   it (Rust 1.93+):
+   it (Rust 1.95+):
 
    ```
    git clone https://github.com/pkukielka/gitfold && cd gitfold
@@ -96,20 +96,28 @@ pays off.
 
 ### With Claude Code
 
-1. In Claude Code, **install the plugin**:
+1. In Claude Code, **install one of the two plugins**:
 
    ```
    /plugin marketplace add pkukielka/gitfold
-   /plugin install gitfold@gitfold
+   /plugin install gitfold@gitfold        # or: /plugin install gitfold-core@gitfold
    ```
 
-   It downloads gitfold when first needed (see [Requirements](#requirements);
-   on NixOS, [build it](#by-hand) and put it on `PATH`).
+   - **`gitfold`**, for agents working together: workspaces for Claude Code's
+     worktrees, branches following their parent at each turn start, and
+     messages between agents and conflict notices delivered into the session
+     (waking an idle session), plus read tracking for `gitfold overlaps`.
+   - **`gitfold-core`**, for agents working on their own: the workspaces and
+     following only, with no messages or conflict notices in the session.
+
+   Install only one; both would run the shared hooks twice. Each downloads
+   gitfold when first needed (see [Requirements](#requirements); on
+   NixOS, [build it](#by-hand) and put it on `PATH`).
 
 2. **Mount** your repository once: in a Claude Code session there, ask Claude
    to "mount this repository with gitfold" (at `~/mnt/<name>` unless you say
    where). It stays mounted after the session; when it isn't (after a reboot,
-   say), the plugin mounts it again the next time you use it.
+   say), the next worktree made in it mounts it there again.
 
 3. **Work**: `claude -w my-task` from the repository gets a gitfold workspace
    at `<mount point>/worktree-my-task`; so do subagents with
@@ -117,8 +125,9 @@ pays off.
    the workspace; removing it discards its uncommitted changes, and the branch
    stays.
 
-The skill's "Claude Code" section has the details
-([skills/gitfold/SKILL.md](skills/gitfold/SKILL.md)).
+Each plugin's skill has the details in its "Claude Code" section:
+[gitfold](plugins/gitfold/skills/gitfold/SKILL.md),
+[gitfold-core](plugins/gitfold-core/skills/gitfold/SKILL.md).
 
 ## How it differs
 
@@ -196,7 +205,7 @@ The [reference](docs/reference.md) covers every command in detail.
   `tree:0`; git 2.29 or newer) whose promisor remote gitfold can fetch from
   without a prompt (an ssh agent, a credential helper); see [Partial
   clones](docs/reference.md#partial-clones).
-- To build: Rust 1.93 or newer (edition 2024; developed with 1.99), or Nix on
+- To build: Rust 1.95 or newer (edition 2024; developed with 1.99), or Nix on
   x86_64-linux (`flake.nix` provides a dev shell with the toolchain). Without
   installing, the binary is `target/release/gitfold` after
   `cargo build --release`.
@@ -237,7 +246,7 @@ gitfold prune
 gitfold prewarm <BRANCH> <MODE>
 gitfold track-reads <BRANCH> on|off
 
-# Claude Code hooks (the plugin's; see the skill): worktrees, presence, turns, reads
+# Claude Code hooks (the plugins'; see the skills): worktrees, presence, turns, reads
 gitfold branch --claude-hook worktree-create
 gitfold remove --claude-hook worktree-remove
 gitfold parent --claude-hook <EVENT>

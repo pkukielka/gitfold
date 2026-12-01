@@ -101,7 +101,7 @@ Options:
 | `--prewarm none\|meta\|content` | `meta` | After opening a snapshot, workspace or view, walk it in the background to fill kernel caches. `meta` makes the first `find`/`git status` fast; `content` also reads every file, so the first grep is fast too, at the cost of page cache equal to the tree size. The directory is usable while this runs (chromium: 0.70 s for a snapshot, 1.16 s for a workspace). |
 | `--prewarm-threads N` | 4 (or half the CPUs, if fewer) | Threads used by each prewarm walk. More only queue in the daemon. |
 | `--prewarm-walks N` | 2 | Walks running at once; walks of what is opened meanwhile wait their turn. |
-| `--track-reads` | off | Record the files Claude Code reads in workspaces, as its hook reports them, for `gitfold overlaps`. A workspace's own setting wins (`gitfold track-reads`). |
+| `--track-reads` | off | Record the files Claude Code reads in workspaces, as the gitfold plugin's hook reports them (not gitfold-core's), for `gitfold overlaps`. A workspace's own setting wins (`gitfold track-reads`). |
 | `--threads N` | number of CPUs (also for 0) | FUSE worker threads; at most half wait for a resting view to wake, git reads the workspaces through the rest (with 1, a first access doesn't wait). |
 
 A workspace can have its own prewarm mode, kept across remounts in the branch's
@@ -221,10 +221,10 @@ cleanly (`git merge-tree --write-tree` tells for sure).
 turns it on for the mount, `gitfold branch --track-reads on|off` or
 `gitfold track-reads <BRANCH> on|off` for one workspace, whatever the mount
 says (in git config, `branch.<BRANCH>.gitfoldTrackReads`; applied at once
-while mounted). Reads are what Claude Code's hook reports (the plugin's
-`gitfold track-reads --claude-hook pre-tool-use`): its Read tool's files, and
-the files simple viewers in its Bash commands show (`cat`, `head`, `tail`,
-`sed`, `less`, `nl` with file arguments), before the tool runs (so a
+while mounted). Reads are what Claude Code's hook reports (the gitfold
+plugin's `gitfold track-reads --claude-hook pre-tool-use`): its Read tool's
+files, and the files simple viewers in its Bash commands show (`cat`, `head`,
+`tail`, `sed`, `less`, `nl` with file arguments), before the tool runs (so a
 command's own `cd` counts once, and a call then denied is recorded too). The
 filesystem records none (why: ARCHITECTURE, "Overlaps"). Other harnesses get
 `W` lines only (`overlaps` notes when a tracked workspace has nothing
@@ -601,15 +601,20 @@ So do a workspace's base following a branch that moved, and the checks of
 
 ### With coding agents
 
-- [skills/gitfold/SKILL.md](../skills/gitfold/SKILL.md) tells agents how to work
-  in a mount: workspaces and snapshots, forking a workspace, branches built
-  on branches, views and merge previews, cleaning up, and what differs from
-  a checkout. It is a Claude Code skill:
-  `ln -s "$PWD/skills/gitfold" ~/.claude/skills/gitfold` (or into a project's
-  `.claude/skills/`). It is plain markdown, so other agents can be pointed at
-  it from their instructions (`AGENTS.md`).
-- The gitfold Claude Code plugin: see [Quick start](../README.md#quick-start) and the
-  skill's "Claude Code" section.
+- [The gitfold skill](../plugins/gitfold/skills/gitfold/SKILL.md) tells agents
+  how to work in a mount: workspaces and snapshots, forking a workspace,
+  branches built on branches, views and merge previews, messages between
+  agents and conflict notices, overlaps and read tracking, cleaning up, and
+  what differs from a checkout. [The gitfold-core
+  skill](../plugins/gitfold-core/skills/gitfold/SKILL.md) is the same without
+  the sections on working as a team (messages, conflict notices, overlaps,
+  read tracking, merge previews). Each is a Claude Code skill:
+  `ln -s "$PWD/plugins/<PLUGIN>/skills/gitfold" ~/.claude/skills/gitfold`
+  (`gitfold` or `gitfold-core`; or into a project's `.claude/skills/`). They
+  are plain markdown, so other agents can be pointed at one from their
+  instructions (`AGENTS.md`).
+- The Claude Code plugins, `gitfold` and `gitfold-core`: see [Quick
+  start](../README.md#quick-start) and each skill's "Claude Code" section.
 - Workspaces an agent only reads a few files in are cheaper without the prewarm
   walk: give their branch prewarm mode `none` (see [Usage](#usage)).
 - **Claude Code's git scans** (measured with Claude Code 2.1.322 and a git
@@ -723,8 +728,9 @@ git -C <REPO> for-each-ref --format='%(refname)' refs/gitfold \
 Your branches and commits are ordinary git and stay. To take gitfold out of a
 repository:
 
-1. With Claude Code, uninstall the plugin (`/plugin`) first, or its hooks will
-   remount the repository when you use it.
+1. With Claude Code, uninstall the plugin (`gitfold` or `gitfold-core`) in
+   `/plugin` first, or its hooks will remount the repository the next time a
+   worktree is made in it.
 2. Remove each workspace (`gitfold list` names them; commits stay; uncommitted
    changes need `--force`), unmount, and delete the snapshot registrations:
 

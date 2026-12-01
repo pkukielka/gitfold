@@ -148,14 +148,15 @@ changing the same lines.
 
 ## Getting gitfold, and mounting a repository
 
-With the gitfold Claude Code plugin, `gitfold` in your Bash is the plugin's
-launcher: the first run downloads the release binary (a few MB, checked
-against the release's checksums), and later runs use it. **Don't build
-gitfold from source, and don't install Rust or cargo for it.** If `gitfold`
-isn't found (no plugin), tell the user how to get it: the plugin (below), or
-a release binary from https://github.com/pkukielka/gitfold/releases. Build
-it only if they ask you to. If it says no release binary runs on this system
-(not Linux, or NixOS without `nix-ld`), tell the user; don't work around it.
+With either gitfold Claude Code plugin (`gitfold` or `gitfold-core`),
+`gitfold` in your Bash is its launcher: the first run downloads the release
+binary (a few MB, checked against the release's checksums), and later runs
+use it. **Don't build gitfold from source, and don't install Rust or cargo
+for it.** If `gitfold` isn't found (no plugin), tell the user how to get it:
+the plugin (below), or a release binary from
+https://github.com/pkukielka/gitfold/releases. Build it only if they ask you
+to. If it says no release binary runs on this system (not Linux, or NixOS
+without `nix-ld`), tell the user; don't work around it.
 
 To mount a repository (the user asks you to, or a worktree couldn't be made
 because the repository was never mounted):
@@ -167,8 +168,9 @@ gitfold mount <the repository's top-level directory> ~/mnt/<name>
 
 Use the mount point the user names, else `~/mnt/<repository name>`; it must
 be an empty directory of theirs. The mount runs in the background and
-outlives the session; with the plugin, it is mounted there again by itself
-after a reboot. Tell the user where it is, and that `gitfold unmount <mount
+outlives the session. When it isn't mounted (after a reboot, say), the next
+workspace made in it (a Claude Code worktree, `gitfold branch`) mounts it
+there again. Tell the user where it is, and that `gitfold unmount <mount
 point>` stops it.
 
 ## Claude Code
@@ -180,8 +182,12 @@ The gitfold plugin bundles this skill and the hooks:
 /plugin install gitfold@gitfold
 ```
 
-It runs the `gitfold` on `PATH`, or else the release matching the plugin
-(Linux x86_64 and aarch64, glibc 2.28 or newer), downloaded to
+The `gitfold-core@gitfold` plugin is the same without read tracking, and
+without delivering messages and conflict notices into the session (install
+one of the two, not both).
+
+The plugin runs the `gitfold` on `PATH`, or else the release matching the
+plugin (Linux x86_64 and aarch64, glibc 2.28 or newer), downloaded to
 `~/.local/share/gitfold/bin` (see above). With it:
 
 - **Claude Code's worktrees are workspaces** (`claude -w <name>`,
@@ -191,10 +197,11 @@ It runs the `gitfold` on `PATH`, or else the release matching the plugin
   removal when the session ends) discards its uncommitted changes, as Claude
   Code does; the branch stays. Subagents' worktrees are kept when they finish:
   `gitfold remove` them.
-- **The mount comes back by itself.** A repository used with gitfold but not
-  mounted (after a reboot, say) is mounted again where `gitfold mount` last
-  mounted it (`gitfold.mountpoint` in its git config), with the flags it had
-  then (`gitfold.mountOptions`);
+- **The mount comes back when a worktree is made.** A repository used with
+  gitfold but not mounted (after a reboot, say) is mounted again, when a
+  worktree is created in it, where `gitfold mount` last mounted it
+  (`gitfold.mountpoint` in its git config), with the flags it had then
+  (`gitfold.mountOptions`);
   if none is recorded, creating a worktree fails, saying so: mount it.
 - **Other repositories are left alone:** a git worktree in
   `.claude/worktrees/<name>`, as without the plugin.
@@ -211,7 +218,8 @@ It runs the `gitfold` on `PATH`, or else the release matching the plugin
   ends (or no hook ran for 30 minutes) it does, when the workspace is idle.
 
 The hooks are `gitfold branch --claude-hook worktree-create`, `gitfold remove
---claude-hook worktree-remove`, the `inbox --claude-hook` ones above, and
+--claude-hook worktree-remove`, the `inbox --claude-hook` ones above,
+`gitfold track-reads --claude-hook pre-tool-use` (read tracking), and
 `gitfold parent --claude-hook session-start`, `session-end`, `subagent-stop`
 and `user-prompt-submit` (your presence, and following at turn start).
 Outside a workspace they do nothing; an error inside one exits 1, shown to
@@ -317,9 +325,9 @@ changing a file: `gitfold changes -- <PATH>...` (one line per branch,
   `gitfold track-reads <BRANCH> on` for an existing one), or for the whole
   mount with `gitfold mount --track-reads`. Turn it on before the agent
   starts: files read before aren't recorded. Reads are what Claude Code's
-  hook (the plugin's) reports: the Read tool's files, and the files `cat`,
-  `head`, `tail`, `sed` ... show in Bash; with other agents, `overlaps` has
-  `W` lines only.
+  hook (the gitfold plugin's) reports: the Read tool's files, and the
+  files `cat`, `head`, `tail`, `sed` ... show in Bash; with other agents,
+  `overlaps` has `W` lines only.
 - **Merge previews:** for branches built on one another, the views show them
   merged (see [Building on another branch](#building-on-another-branch)).
   For any branches, without making a branch or a workspace, make the merge

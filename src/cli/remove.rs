@@ -145,7 +145,7 @@ pub struct RemoveArgs {
     pub wait: u64,
     /// As Claude Code's `WorktreeRemove` hook (`worktree-remove`): removes
     /// the worktree it names, its changes discarded (Claude Code asks first),
-    /// its branch kept. See skills/gitfold/SKILL.md.
+    /// its branch kept. See plugins/gitfold/skills/gitfold/SKILL.md.
     #[arg(long, value_enum, value_name = "EVENT", exclusive = true)]
     pub claude_hook: Option<RemoveHook>,
 }

@@ -12,11 +12,12 @@ second however big the repository, and costs only the files you change. Each
 is a real git worktree, so agents, editors and git itself work there as in
 any checkout. This guide walks through the situations where that pays off.
 For how each command behaves, see the [reference](reference.md); for the
-advice gitfold gives agents, the [skill](../skills/gitfold/SKILL.md).
+advice gitfold gives agents, the
+[skill](../plugins/gitfold/skills/gitfold/SKILL.md).
 
-To install gitfold (or its Claude Code plugin), see the README's [Quick
-start](../README.md#quick-start). The examples use a small repository, `shop`,
-cloned at `~/src/shop` and mounted at `~/mnt/shop`:
+To install gitfold (or one of its Claude Code plugins), see the README's
+[Quick start](../README.md#quick-start). The examples use a small repository,
+`shop`, cloned at `~/src/shop` and mounted at `~/mnt/shop`:
 
 ```
 $ mkdir -p ~/mnt/shop
@@ -78,7 +79,7 @@ agent/docs-refresh                              1        0        0  b291a8fad80
 agent/fix-tax                                   1        0        0  b291a8fad806     4s          fixing tax rounding
 ```
 
-**With Claude Code**, the gitfold plugin does this for you: in a mounted
+**With Claude Code**, either gitfold plugin does this for you: in a mounted
 repository, `claude -w review-pr` (and every subagent with
 `isolation: worktree`) gets a workspace on a new branch `worktree-review-pr`,
 at `~/mnt/shop/worktree-review-pr`, instead of a full worktree under
@@ -382,9 +383,9 @@ subject: README
 checkout-api documents /checkout in README.md; leave that file to them
 ```
 
-With the Claude Code plugin you don't run `inbox` at all: messages appear in
-the agent's conversation by themselves, and wake it if it is idle. Other
-agents can run `gitfold inbox --wait` between tasks.
+With the gitfold Claude Code plugin you don't run `inbox` at all: messages
+appear in the agent's conversation by themselves, and wake it if it is idle.
+Other agents can run `gitfold inbox --wait` between tasks.
 
 To wait for a handoff, watch the other agent's task folder. This waits until
 a file in it changes and says which (or, after ten minutes without a change,

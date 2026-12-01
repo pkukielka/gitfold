@@ -1,7 +1,7 @@
 //! Following at an agent's safe moments, and its presence
 //! (layers-design/15-tree-spec.md, section 3): `gitfold parent --claude-hook
-//! EVENT`. Session start and each turn start mark the agent present in its
-//! workspace, session end and a subagent's stop unmark it (see
+//! EVENT`. Session start, each turn start and each tool call mark the agent
+//! present in its workspace, session end and a subagent's stop unmark it (see
 //! `state::agents`); at turn start its branch takes its parent's new
 //! commits, if it follows it, and what happened becomes the agent's context.
 
@@ -24,6 +24,9 @@ pub enum ParentHook {
     SessionEnd,
     SubagentStop,
     UserPromptSubmit,
+    /// After each tool call: marks its agent (a subagent, or the session)
+    /// present, as the inbox hook of that event does (for a plugin without it).
+    PostToolUse,
 }
 
 /// `gitfold parent --claude-hook EVENT`: nothing outside a workspace; its
@@ -54,6 +57,7 @@ fn run(event: ParentHook, input: &str) -> Result<()> {
             out!("{}", turn_start(&common_dir, &state, session.as_deref())?)?;
             Ok(())
         }
+        ParentHook::PostToolUse => mark(&state, field(input, "agent_id").or(session).as_deref()),
     }
 }
 

@@ -71,7 +71,7 @@ pub struct ParentArgs {
     #[arg(long, hide = true, requires = "update", conflicts_with = "yes")]
     pub auto: bool,
     // As Claude Code's hooks (`session-start`, `session-end`,
-    // `subagent-stop`, `user-prompt-submit`): an agent's presence in its
+    // `subagent-stop`, `user-prompt-submit`, `post-tool-use`): an agent's presence in its
     // workspace, and following at its turn start (`cli::claude::parent`).
     #[arg(long, value_enum, value_name = "EVENT", exclusive = true, hide = true)]
     pub claude_hook: Option<super::claude::ParentHook>,

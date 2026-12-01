@@ -2,8 +2,9 @@
 name = "gitfold"
 version = "0.5.2"
 edition = "2024"
-# The newest any dependency needs (rable); README "Requirements".
-rust-version = "1.93"
+# What the code needs (AtomicUsize::try_update, 1.95; the dependencies need
+# 1.93 at most, rable); README "Requirements". clippy checks it.
+rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
