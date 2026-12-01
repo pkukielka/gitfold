@@ -180,6 +180,7 @@ Then, per request (`fs/workspace/`):
 | `src/shell.rs` | what a shell command reads: the files simple viewers and `<` name, from its syntax tree (`rable`) |
 | `plugins/gitfold/`, `plugins/gitfold-core/`, `.claude-plugin/marketplace.json` | the Claude Code plugins, each with its skill, its hooks (gitfold's also deliver messages and conflict notices, and track reads) and the launcher they run (`bin/gitfold`, the same in both), which uses a gitfold on `PATH` or downloads the release of its plugin's `VERSION` |
 | `.github/workflows/release.yml` | on a version tag, the Linux release binaries (glibc 2.28) the launcher downloads |
+| `.github/workflows/check.yml` | on pull requests and pushes to main: rustfmt, clippy (including the `rust-version` check) and the unit tests; the FUSE suites stay local |
 | `src/cli/inbox/mod.rs` | `inbox` (and its Claude Code hook outputs) and `send` |
 | `src/cli/inbox/message.rs` | the message format: listing, taking and parsing message files |
 | `src/cli/inbox/watch.rs` | `watch`: waiting for a change in a task folder |
