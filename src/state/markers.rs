@@ -36,6 +36,9 @@ pub struct Markers {
     appended: usize,
     /// Records appended since the last `sync` (or compaction, synced).
     unsynced: bool,
+    /// A compaction's rename isn't known durable (its directory sync failed):
+    /// `sync` retries it, as the log on disk may still be the old one.
+    rename_unsynced: bool,
 }
 
 /// Record opcodes; each record is `op path NUL` (paths never contain NUL).
@@ -61,7 +64,11 @@ impl Markers {
     pub fn open(path: &Path) -> io::Result<Markers> {
         let (whiteouts, opaque, compact) = Self::parse(path)?;
         let log = match compact {
-            true => Self::rewrite(path, &whiteouts, &opaque)?,
+            true => {
+                let (log, synced) = Self::rewrite(path, &whiteouts, &opaque)?;
+                synced?;
+                log
+            }
             false => {
                 let log = OpenOptions::new().create(true).append(true).open(path)?;
                 // Records a daemon appended before it died unsynced (see `sync`)
@@ -77,6 +84,7 @@ impl Markers {
             log,
             appended: 0,
             unsynced: false,
+            rename_unsynced: false,
         })
     }
 
@@ -115,23 +123,30 @@ impl Markers {
 
     /// Rewrites the log as the live markers only.
     fn compact(&mut self) -> io::Result<()> {
-        self.log = Self::rewrite(&self.path, &self.whiteouts, &self.opaque)?;
+        let (log, synced) = Self::rewrite(&self.path, &self.whiteouts, &self.opaque)?;
+        // The new log is in place, synced or not: records go on to it.
+        self.log = log;
         self.appended = 0;
         self.unsynced = false;
-        Ok(())
+        self.rename_unsynced = synced.is_err();
+        synced
     }
 
     /// Replaces the log at `path` with records of these markers; returns it
-    /// opened for appending.
-    fn rewrite(path: &Path, whiteouts: &PathSet, opaque: &PathSet) -> io::Result<File> {
+    /// opened for appending: the file written, not `path` opened again (were
+    /// that to fail, records would go on to the old, replaced file).
+    fn rewrite(
+        path: &Path,
+        whiteouts: &PathSet,
+        opaque: &PathSet,
+    ) -> io::Result<(File, io::Result<()>)> {
         let mut data = Vec::new();
         for (kind, set) in [(Kind::Whiteout, whiteouts), (Kind::Opaque, opaque)] {
             for p in set {
                 push_record(&mut data, kind, true, p);
             }
         }
-        fsutil::write_atomic(path, &data)?;
-        OpenOptions::new().append(true).open(path)
+        fsutil::replace(path, &data)
     }
 
     fn of(&self, kind: Kind) -> &PathSet {
@@ -175,6 +190,10 @@ impl Markers {
     /// Flushes appended records to stable storage, if any are not yet: a
     /// flush costs a device cache flush even with nothing to write.
     pub fn sync(&mut self) -> io::Result<()> {
+        if self.rename_unsynced {
+            fsutil::sync_parent(&self.path)?;
+            self.rename_unsynced = false;
+        }
         if self.unsynced {
             self.log.sync_data()?;
             self.unsynced = false;
