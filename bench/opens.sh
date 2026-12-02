@@ -6,7 +6,8 @@
 # Claude Code Bash tool (it runs Claude Code's grep).
 # usage: bench/opens.sh <repo>...
 set -uo pipefail
-BIN=$(dirname "$0")/../target/release/gitfold
+# Absolute: the cleanup runs it from `/`.
+BIN=$(realpath "$(dirname "$0")/../target/release/gitfold")
 MNT=/tmp/gf-measure/mnt
 CLAUDE_BIN=${CLAUDE_CODE_EXECPATH:?}
 PATTERN=gitfoldmeasureneedle

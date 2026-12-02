@@ -917,3 +917,69 @@ Notes:
   environment variable; make then passes the kernel's own 381 KB `modules` list to every
   command, past Linux's 128 KiB per string (`Argument list too long` at the module link).
   `bench/kbuild.sh` unsets it.
+
+## 2026-12-02, re-measurement after the base-move and request-parking changes
+
+Three changes to how workspaces wait on their lock preceded this run: a base move no longer
+reads files (identical ones are dropped in the background), slow waits are logged, and a busy
+workspace parks requests instead of taking every request thread (every handler that can wait on
+a workspace's lock goes through one admission step). Release build of `workspace-admission`
+(c77a28f), same machine and clones as before. The machine ran slower than before, natively too
+(CPU governor `powersave`); compare each gitfold figure with the native one beside it, not with
+an older date.
+
+`GF_WAIT_PREWARM=1 bench/bench.sh ~/work/bench/chromium PermissionRequestManager`, and
+`GF_TARGET=bench-ws` for a workspace. ms, first run / repeat (2026-11-17 in brackets); native
+from the snapshot run:
+
+| cmd         | native      | snapshot                    | workspace                   |
+|-------------|-------------|-----------------------------|-----------------------------|
+| open        |             | 958 (882)                   | 774 (906)                   |
+| prewarm     |             | 690 (703)                   | 1111 (1153)                 |
+| find        | 615 / 569   | 451 / 443 (350 / 348)       | 443 / 446 (351 / 353)       |
+| Claude grep | 5511 / 4483 | 5258 / 4373 (7142 / 4187)   | 5528 / 4397 (5685 / 4167)   |
+| rg          | 410 / 411   | 2355 / 440 (2624 / 407)     | 2678 / 431 (2960 / 412)     |
+| git status  | 878 / 877   | 935 / 748 (881 / 697)       | 971 / 766 (944 / 714)       |
+
+Native repeats were 474 (find), 4228 (Claude grep), 362 (rg) and 855 (git status) on 2026-11-17.
+Against each run's own native repeat, the ratios held: warm find 0.78-0.79 (0.74), Claude grep
+0.98-0.99 (0.99), rg 1.07-1.11 (1.12-1.14), git status 0.85-0.87 (0.82-0.84). Daemon anonymous
+memory after the warm runs: snapshot 66, 77, 229 and 66 MB, workspace 127, 136, 292 and 127 MB
+(as before).
+
+The other scripts (last run in brackets):
+
+- **`bench/writes.sh ~/work/spark`** (2026-10-26): untar 2966 / 2854 (2997 / 2801), `rm -r`
+  1145 / 1147 (1234 / 1231), 1 GiB file 505 / 469 (772 / 711; native 397 → 148 ms on this disk),
+  `cp -r sql/` 1637 / 1672 (1810 / 1832), appends 124 / 53 (114 / 43). Writes go through the
+  admission step; a write's data is copied only when it is parked.
+- **`bench/tree.sh`** (2026-11-17; views as after that day's "views performance" fixes): warm
+  `@live` find 444 (361) and rg 391 (359), as native slowed; `@committed` refresh 273 / 600 ms
+  (596 / 755); a resting `@live` with an edit 1166 / 1100 (1081 / 988), a resting `@committed`
+  with a commit 21 / 20 ms (17 / 17); trial merges 3724 / 3818 (3816 / 3748); `parent --update` of a
+  clean workspace 1998 / 2063 (1946 / 1944; native `git rebase` 1991 / 2017, was 1969 / 1936).
+  Faster through other work since: `parent --update` without a workspace 16 / 15 ms (112 / 107),
+  the landing check 36 / 17 ms (72 / 56), `changes -- AUTHORS` 730 / 737 ms (829 / 819).
+- **`bench/notices.sh`** (2026-11-18), the run with `main`'s build for the idle row: a notice in
+  the uncommitted side's inbox 2345 cold / 1934 warm (2310 / 1932), the check 1500 / 1008
+  (1580 / 986); a commit touching no one's work 944 (946); 12 related workspaces 970 / 37
+  (961 / 33). Idle CPU, 12 workspaces open, 60 s: 270 and 290 ms; `main` (ce5e960, without
+  request parking) 280 ms in the same run (2026-11-18: 190-220 ms). Parking costs nothing idle;
+  the rise since predates it, or is the machine.
+- **`bench/opens.sh ~/work/spark ~/work/bench/chromium`** (2026-11-14), cold / warm, no-open:
+  spark rg 175 / 37 (201 / 37), tar 1579 / 339 (1585 / 311); Chromium rg 3277 / 423 (3757 /
+  400), Claude grep 8374 / 4392 (9037 / 4168), tar 28833 / 5371 (29409 / 4827). Cold runs are
+  faster; warm ones are up to 11% slower.
+
+Notes:
+
+- **Benchmark scripts fixed on the way.** `writes.sh` had not run since the tests' library
+  made its own scratch directory (it needs `NAME`); `opens.sh` cleaned up with a relative path
+  from `/`, leaving its `gf-measure` workspace behind. `tree.sh` failed at the trial merges: after
+  a commit git (2.54) runs `maintenance run --auto` detached, in the workspace it committed in,
+  and the removal right after found it there (in use). `tree.sh` and `notices.sh` now give every
+  git they start `maintenance.autoDetach=false` and `gc.auto=0` (in the environment, the
+  repository's config left alone); `maintenance.auto` stays on, as gitfold's commit-graph upkeep
+  follows it. Users can hit this too, removing a workspace right after a commit: `gitfold remove`
+  names the process, and `--wait` waits for it.
+- **The Linux kernel builds were not re-run** this time.

@@ -11,6 +11,13 @@
 # commit on a fresh mount, "warm" = the following ones (median). The check's
 # own time is the daemon's debug line (`checked in`).
 set -euo pipefail
+# After a commit git runs `maintenance run --auto` detached, in the workspace
+# it committed in: a removal right after then refuses (in use). Run in the
+# foreground instead, and without its gc (not what is measured); for every git
+# the run starts (the repository's config left alone). `maintenance.auto`
+# stays: gitfold's commit-graph upkeep follows it.
+export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=gc.auto GIT_CONFIG_VALUE_0=0 \
+    GIT_CONFIG_KEY_1=maintenance.autoDetach GIT_CONFIG_VALUE_1=false
 
 REPO=$(realpath "$1")
 OTHER_BIN=${2:+$(realpath "$2")}

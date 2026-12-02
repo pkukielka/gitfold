@@ -318,4 +318,42 @@ check "the move's phases logged" logged "workspace big: base .* locked: .* prepa
 rm "$BW/probe"
 unmount_fs
 check "and summed up at unmount" logged "workspace big: [0-9]* requests waited over 1 s for the workspace"
+
+echo "== a busy workspace doesn't take every request thread"
+# Two request threads: from one blocked on a workspace on, requests to a busy
+# workspace are parked, answered later from a thread of its own.
+GITFOLD_TEST_MOVE_DELAY_MS=6000 mount_fs --threads 2
+ls "$W" >/dev/null                         # the other workspace, open
+echo v >>"$BW/bulk/f2"; BG commit -qam busy
+sleep 2                                    # the move holds big's lock
+pids= started=$(date +%s%N)
+for i in $(seq 20 29); do                  # lookups there of names never seen:
+    (stat "$BW/bulk2/none$i" >/dev/null 2>&1; echo $? >"$T/parked$i") &   # uncached
+    pids="$pids $!"
+done
+for i in $(seq 30 34); do                  # reads of files not read since mounting,
+    cat "$BW/bulk2/f$i" >"$T/read$i" 2>&1 &
+    pids="$pids $!"
+done
+for i in $(seq 35 39); do                  # and writes
+    echo more >>"$BW/bulk2/f$i" &
+    pids="$pids $!"
+done
+sleep 0.5
+t0=$(date +%s%N); echo x >"$W/probe-busy"; t1=$(date +%s%N)   # a create: reaches gitfold
+took=$(((t1 - t0) / 1000000))
+check "the other workspace answers meanwhile ($took ms)" test "$took" -lt 1000
+wait $pids
+waited=$((($(date +%s%N) - started) / 1000000))
+check "the lookups waited for big ($waited ms)" test "$waited" -ge 2000
+eq "and were answered (no such file) once it was free" "1 1 1 1 1 1 1 1 1 1" \
+    "$(cat "$T"/parked2? | tr '\n' ' ' | sed 's/ $//')"
+eq "the reads too" "30 31 32 33 34" "$(cat "$T"/read3? | tr '\n' ' ' | sed 's/ $//')"
+eq "and the writes" "35 more|36 more|37 more|38 more|39 more" \
+    "$(for i in $(seq 35 39); do cat "$BW/bulk2/f$i" | paste -sd' '; done | paste -sd'|')"
+BG checkout -q -- bulk2
+rm "$W/probe-busy"
+for _ in $(seq 100); do big_base && break; sleep 0.1; done
+check "base follows" big_base
+unmount_fs
 finish
