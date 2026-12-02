@@ -32,8 +32,15 @@ const AFTER_GIT: &str = "branch from it once that is done";
 
 /// Files of a state directory a fork copies (`upper` is copied as a tree;
 /// `branch` is written for the fork; `tmp` holds only interrupted copy-ups).
-/// The read log too: the changes copied were built on those reads.
-const COPIED: [&str; 4] = [state::BASE, state::MARKERS, state::TIMES, state::READS];
+/// The read log too: the changes copied were built on those reads; and the
+/// files still to drop, copied with them.
+const COPIED: [&str; 5] = [
+    state::BASE,
+    state::MARKERS,
+    state::TIMES,
+    state::READS,
+    state::DROPS,
+];
 
 /// The source's git index, copied into the new state directory with the rest
 /// (under the same lock) and moved into the fork's registration.
@@ -184,7 +191,7 @@ pub fn copy_state_dir(src: &StateDir, dst: &Path) -> Result<()> {
     for name in COPIED {
         match fs::copy(src.dir.join(name), dst.join(name)) {
             Ok(_) => {}
-            // Markers and times exist only once something needed them.
+            // Markers, times and drops exist only once something needed them.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && name != state::BASE => {}
             Err(e) => return Err(e).with_context(|| format!("copying {name}")),
         }

@@ -48,6 +48,9 @@ pub const UPPER: &str = "upper";
 pub const MARKERS: &str = "markers";
 /// The timestamps of files dropped from upper.
 pub const TIMES: &str = "times";
+/// Upper files to drop once checked identical to the base: paths, each
+/// followed by NUL (see `rebase`).
+pub const DROPS: &str = "drops";
 /// Copy-ups in progress.
 const TMP: &str = "tmp";
 /// The read log (`reads`): what Claude Code's hook reported.
@@ -109,6 +112,10 @@ impl StateDir {
 
     pub fn times(&self) -> PathBuf {
         self.dir.join(TIMES)
+    }
+
+    pub fn drops(&self) -> PathBuf {
+        self.dir.join(DROPS)
     }
 
     pub fn tmp(&self) -> PathBuf {

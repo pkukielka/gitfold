@@ -34,6 +34,8 @@ pub struct Markers {
     log: File,
     /// Records appended since the last compaction.
     appended: usize,
+    /// Records appended since the last `sync` (or compaction, synced).
+    unsynced: bool,
 }
 
 /// Record opcodes; each record is `op path NUL` (paths never contain NUL).
@@ -74,6 +76,7 @@ impl Markers {
             path: path.to_path_buf(),
             log,
             appended: 0,
+            unsynced: false,
         })
     }
 
@@ -114,6 +117,7 @@ impl Markers {
     fn compact(&mut self) -> io::Result<()> {
         self.log = Self::rewrite(&self.path, &self.whiteouts, &self.opaque)?;
         self.appended = 0;
+        self.unsynced = false;
         Ok(())
     }
 
@@ -156,6 +160,7 @@ impl Markers {
         if changed {
             let mut record = Vec::with_capacity(path.len() + 2);
             push_record(&mut record, kind, present, path);
+            self.unsynced = true;
             (&self.log).write_all(&record)?;
             self.appended += 1;
             // `rm -r` of a large directory adds a whiteout per file, then replaces
@@ -167,9 +172,14 @@ impl Markers {
         Ok(changed)
     }
 
-    /// Flushes appended records to stable storage.
-    pub fn sync(&self) -> io::Result<()> {
-        self.log.sync_data()
+    /// Flushes appended records to stable storage, if any are not yet: a
+    /// flush costs a device cache flush even with nothing to write.
+    pub fn sync(&mut self) -> io::Result<()> {
+        if self.unsynced {
+            self.log.sync_data()?;
+            self.unsynced = false;
+        }
+        Ok(())
     }
 
     /// Removes the markers of `kind` strictly below directory `dir`.
