@@ -126,6 +126,9 @@ pub struct Workspace {
     /// Paths of upper files written since the last check for ones identical to
     /// the base again (see `rebase`).
     touched: Mutex<HashSet<Vec<u8>>>,
+    /// Upper files a rebase left to drop once checked identical to the new
+    /// base, in order (persisted in `drops`; see `rebase`).
+    drops: Mutex<rebase::Drops>,
     /// The files read, if recorded (see `reads`).
     reads: Mutex<Option<reads::Reads>>,
     /// What tells its branch's own commits from gitfold's moves of it
@@ -258,6 +261,7 @@ impl Workspace {
         // The registration's directory name is deterministic, so the `.git`
         // file can be written before the workspace exists.
         let gitfile = format!("gitdir: {}\n", state.admin.display()).into_bytes();
+        let drops = rebase::read_drops(&state.drops())?;
         Ok(Workspace {
             upper,
             task: None,
@@ -275,6 +279,7 @@ impl Workspace {
             listings: Mutex::new(HashMap::new()),
             removing: AtomicBool::new(false),
             touched: Mutex::new(HashSet::new()),
+            drops: Mutex::new(drops),
             reads: Mutex::new(None),
             last_recorded_base: Mutex::new(None),
             commits: None,

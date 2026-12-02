@@ -17,26 +17,32 @@
 //!    that N changes is copied up with the mtime it showed; a path absent from
 //!    the view that N adds gets a whiteout, also below opaque directories where
 //!    N has a directory. Made durable before step 2.
-//! 2. Switch: persist the stamps of step 3's files, then the new base.
-//! 3. Clean up (same view under N): upper files identical to N's (content and
-//!    mode) are dropped and keep showing their upper mtime and ctime (`times`),
-//!    so the index git just wrote still matches by stat; whiteouts of paths N
-//!    doesn't have, and opaque markers step 1 made unnecessary, are dropped.
+//! 2. Switch: queue the upper files N has a file at (`drops`), then persist
+//!    the new base.
+//! 3. Clean up (same view under N): whiteouts of paths N doesn't have, and
+//!    opaque markers step 1 made unnecessary, are dropped.
 //!
-//! A rebase runs under the exclusive `layers` lock; its cost is proportional to
-//! the difference between B and N (the files of the commit), and only files
-//! that may be dropped are read.
+//! A rebase runs under the exclusive `layers` lock, which every request to
+//! the workspace waits on, so it reads no file content: its cost is
+//! proportional to the paths B and N disagree on.
 //!
-//! `sync` also drops upper files written since its last pass that are identical
-//! to the base again (git rewrites unchanged files in `stash`, `rebase --abort`).
-//! Those are read under the shared lock and re-checked by `stat` under the
-//! exclusive one; files changed in the last second wait for a later pass.
+//! Upper files identical to the base (content and mode) are dropped apart,
+//! outside that lock, keeping their upper mtime and ctime (`times`) so the
+//! index git wrote still matches by stat: kept meanwhile, they show the same.
+//! `sync` drops, in batches, the files a rebase queued (persisted in `drops`,
+//! so a remount goes on where it stopped; a `git reset` across many commits
+//! leaves hundreds of thousands to read) and the upper files written since its
+//! last pass (git rewrites unchanged files in `stash`, `rebase --abort`).
+//! Which base file each shows over is read under the shared lock; the file is
+//! hashed under none, and its `stat` re-checked under the exclusive lock,
+//! briefly, before it is dropped. Files changed in the last second wait for a
+//! later pass.
 //!
 //! A base moved to the branch's own new commits (not a move gitfold made, see
 //! `own_commits`) is a commit step, sent on for the conflict notices
 //! (`Workspace::with_commits`, `fs::views::notices`).
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt;
@@ -66,6 +72,67 @@ const MAX_TOUCHED: usize = 100_000;
 /// Files changed more recently than this are not dropped yet (see
 /// `drop_unchanged`).
 const RECENT: Duration = Duration::from_secs(1);
+
+/// Files checked and dropped together: the exclusive lock is held to re-check
+/// and remove one batch.
+const DROP_BATCH: usize = 256;
+
+/// How long one `sync` drops queued files (`drop_queued`) before going on.
+const DROP_BUDGET: Duration = Duration::from_secs(2);
+
+/// The queue of files to drop persisted at `path` (see `queue_drops`).
+pub(super) fn read_drops(path: &std::path::Path) -> io::Result<Drops> {
+    let queue: VecDeque<_> = match fs::read(path) {
+        Ok(data) => (data.split(|b| *b == 0))
+            .filter(|p| !p.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect(),
+        Err(e) if not_found(&e) => VecDeque::new(),
+        Err(e) => return Err(e),
+    };
+    Ok(Drops {
+        in_file: queue.len(),
+        queue,
+        busy: false,
+    })
+}
+
+/// The files a rebase left to drop (`queue_drops`), and how many entries
+/// their file holds: kept together, under one lock, as the file follows the
+/// queue.
+pub(super) struct Drops {
+    queue: VecDeque<Vec<u8>>,
+    in_file: usize,
+    /// A `drop_queued` runs.
+    busy: bool,
+}
+
+impl Drops {
+    /// Brings the file at `path` in line with the queue: removed once it is
+    /// empty, rewritten once mostly entries dropped already (each costs a
+    /// check after a remount).
+    fn persist(&mut self, path: &std::path::Path) -> io::Result<()> {
+        if self.queue.is_empty() {
+            if self.in_file == 0 {
+                return Ok(());
+            }
+            match fs::remove_file(path) {
+                Err(e) if !not_found(&e) => return Err(e),
+                _ => {}
+            }
+            self.in_file = 0;
+        } else if self.in_file > 2 * self.queue.len() + DROP_BATCH {
+            let mut data = Vec::new();
+            for path in &self.queue {
+                data.extend_from_slice(path);
+                data.push(0);
+            }
+            crate::fsutil::write_atomic(path, &data)?;
+            self.in_file = self.queue.len();
+        }
+        Ok(())
+    }
+}
 
 /// Above this many files created by a rebase, the whole file system is synced
 /// instead of each file.
@@ -115,8 +182,8 @@ impl Seen {
 /// What steps 2 and 3 act on, collected by step 1.
 #[derive(Default)]
 struct Plan {
-    /// Upper files whose path N has a file at: (path, N's file id).
-    maybe_same: Vec<(Vec<u8>, u32)>,
+    /// Upper files whose path N has a file at: to drop if identical.
+    maybe_same: Vec<Vec<u8>>,
     /// Whiteouts of paths N doesn't have.
     stale_whiteouts: Vec<Vec<u8>>,
     /// Opaque markers N makes unnecessary (step 1 whited out what they hid).
@@ -185,7 +252,15 @@ impl Workspace {
             return rebased;
         }
         let dropped = if rebased.is_ok() {
-            self.drop_unchanged(store)
+            // The queue at unmount waits for the next mount: an unmount
+            // shouldn't wait on reading it.
+            let unchanged = self.drop_unchanged(store);
+            let queued = if fetch {
+                self.drop_queued(store)
+            } else {
+                Ok(())
+            };
+            unchanged.and(queued)
         } else {
             self.limit_touched();
             Ok(())
@@ -236,59 +311,170 @@ impl Workspace {
 
     /// Drops the touched upper files that are identical to the base.
     fn drop_unchanged(&self, store: &Store) -> Result<()> {
-        let touched = std::mem::take(&mut *self.touched.lock());
-        if touched.is_empty() {
-            return Ok(());
-        }
-        // Read and hash under the shared lock: writes go on meanwhile. A file
-        // changed in the last second is left for a later pass: timestamps move
-        // in coarse ticks, so a write landing after the hash could leave its
-        // `stat` unchanged and be dropped with the file.
-        let recent = SystemTime::now() - RECENT;
-        let mut same = Vec::new();
-        let mut later = Vec::new();
-        {
-            let layers = self.layers.read();
-            for path in touched {
-                if let Some(Lower::File(file_id)) = self.visible_lower(store, &layers, &path)
-                    && let Some(seen) = self.same_as_stored(store, &path, file_id)?
-                {
-                    if seen.stamp.ctime >= recent {
-                        later.push(path);
-                    } else {
-                        same.push((path, file_id, seen));
-                    }
+        let touched: Vec<_> = std::mem::take(&mut *self.touched.lock())
+            .into_iter()
+            .collect();
+        let mut dropped = 0;
+        let mut failed = Ok(());
+        for batch in touched.chunks(DROP_BATCH) {
+            match self.drop_identical(store, batch) {
+                Ok((n, later)) => {
+                    dropped += n;
+                    self.touched.lock().extend(later);
+                }
+                // Kept for the next pass; the other batches go on.
+                Err(e) => {
+                    self.touched.lock().extend(batch.iter().cloned());
+                    failed = Err(e);
                 }
             }
         }
-        self.touched.lock().extend(later);
-        if same.is_empty() {
+        if dropped > 0 {
+            info!(
+                "workspace {}: {dropped} unchanged files dropped",
+                self.state.branch
+            );
+        }
+        failed
+    }
+
+    /// Drops, in batches, the files a rebase queued that are identical to the
+    /// base, for `DROP_BUDGET` at most; the rest wait for the next call.
+    fn drop_queued(&self, store: &Store) -> Result<()> {
+        // One at a time (a removal syncs too): another's batch drained while
+        // this one persists the queue would be missing from the file.
+        {
+            let mut drops = self.drops.lock();
+            if drops.busy {
+                return Ok(());
+            }
+            drops.busy = true;
+        }
+        let started = Instant::now();
+        let mut dropped = 0;
+        let mut later = Vec::new();
+        let mut failed = Ok(());
+        while started.elapsed() < DROP_BUDGET && self.git_idle() {
+            let batch: Vec<_> = {
+                let mut drops = self.drops.lock();
+                let n = drops.queue.len().min(DROP_BATCH);
+                drops.queue.drain(..n).collect()
+            };
+            if batch.is_empty() {
+                break;
+            }
+            match self.drop_identical(store, &batch) {
+                Ok((n, recent)) => {
+                    dropped += n;
+                    later.extend(recent);
+                }
+                Err(e) => {
+                    // Kept for a later call, behind the rest: a file that
+                    // keeps failing doesn't hold up the others.
+                    self.drops.lock().queue.extend(batch);
+                    failed = Err(e);
+                    break;
+                }
+            }
+        }
+        let mut drops = self.drops.lock();
+        drops.queue.extend(later);
+        log::debug!(
+            "workspace {}: {dropped} queued files dropped, {} left",
+            self.state.branch,
+            drops.queue.len()
+        );
+        if drops.queue.is_empty() && dropped > 0 {
+            info!("workspace {}: queued files dropped", self.state.branch);
+        }
+        let persisted = drops.persist(&self.state.drops());
+        drops.busy = false;
+        failed.and(persisted.map_err(Into::into))
+    }
+
+    /// Queues upper files `paths` to drop once checked identical to the base
+    /// (`drop_queued`), persisted. Not synced: a queue lost leaves only
+    /// identical files in upper, and a path torn by a crash is checked like
+    /// any other.
+    fn queue_drops(&self, paths: Vec<Vec<u8>>) -> io::Result<()> {
+        if paths.is_empty() {
             return Ok(());
+        }
+        let mut data = Vec::new();
+        for path in &paths {
+            data.extend_from_slice(path);
+            data.push(0);
+        }
+        // Under the queue's lock: the file is removed with the queue empty.
+        let mut drops = self.drops.lock();
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.state.drops())?;
+        io::Write::write_all(&mut file, &data)?;
+        drops.in_file += paths.len();
+        drops.queue.extend(paths);
+        Ok(())
+    }
+
+    /// Drops those of upper files `paths` that show over a base file with
+    /// their content and mode; returns how many, and those changed too
+    /// recently to tell (see `RECENT`). Holds the exclusive lock only to
+    /// re-check and drop.
+    fn drop_identical(&self, store: &Store, paths: &[Vec<u8>]) -> Result<(usize, Vec<Vec<u8>>)> {
+        // Which base file each shows over.
+        let lower: Vec<_> = {
+            let layers = self.layers.read();
+            (paths.iter())
+                .filter_map(|path| match self.visible_lower(store, &layers, path) {
+                    Some(Lower::File(file_id)) => Some((path, file_id)),
+                    _ => None,
+                })
+                .collect()
+        };
+        // Read and hashed under no lock: a change meanwhile shows in the `stat`
+        // re-checked below. A file changed in the last second is left for a
+        // later pass: timestamps move in coarse ticks, so a write landing after
+        // the hash could leave its `stat` unchanged and be dropped with the
+        // file.
+        let recent = SystemTime::now() - RECENT;
+        let mut same = Vec::new();
+        let mut later = Vec::new();
+        for (path, file_id) in lower {
+            if let Some(seen) = self.same_as_stored(store, path, file_id)? {
+                if seen.stamp.ctime >= recent {
+                    later.push(path.clone());
+                } else {
+                    same.push((path, file_id, seen));
+                }
+            }
+        }
+        if same.is_empty() {
+            return Ok((0, later));
         }
         // Drop those still as they were when read.
         let mut layers = self.layers.write();
         let mut dropped = Vec::new();
         for (path, file_id, seen) in same {
             let unchanged = matches!(
-                self.visible_lower(store, &layers, &path),
+                self.visible_lower(store, &layers, path),
                 Some(Lower::File(id)) if id == file_id
-            ) && fs::symlink_metadata(self.upper_path(&path))
+            ) && fs::symlink_metadata(self.upper_path(path))
                 .is_ok_and(|meta| Seen::of(&meta) == seen);
             if unchanged {
-                layers.times.set(&path, Some(seen.stamp));
-                dropped.push(path);
+                layers.times.set(path, Some(seen.stamp));
+                dropped.push(path.clone());
             }
         }
+        // A file shows over the base's copy only as far as the markers say:
+        // one removed but not yet durable (a whiteout, an opaque directory)
+        // would come back after a crash and hide the copy of a file dropped.
+        layers.markers.sync()?;
         layers.times.save()?;
         let removed = self.remove_upper(&dropped);
         self.changed();
         removed?;
-        info!(
-            "workspace {}: {} unchanged files dropped",
-            self.state.branch,
-            dropped.len()
-        );
-        Ok(())
+        Ok((dropped.len(), later))
     }
 
     fn remove_upper(&self, paths: &[Vec<u8>]) -> io::Result<()> {
@@ -356,14 +542,10 @@ impl Workspace {
             self.sync_created(&plan.created)?;
         }
 
-        // 2. Switch.
-        let mut dropped = Vec::new();
-        for (path, file_id) in std::mem::take(&mut plan.maybe_same) {
-            if let Some(seen) = self.same_as_stored(store, &path, file_id)? {
-                layers.times.set(&path, Some(seen.stamp));
-                dropped.push(path);
-            }
-        }
+        // 2. Switch. The queue before the base: entries are checked against
+        // the base shown when they are dropped, whichever that is.
+        let to_drop = plan.maybe_same.len();
+        self.queue_drops(std::mem::take(&mut plan.maybe_same))?;
         layers.times.save()?;
         self.state.write_base(&new.id)?;
         layers.base = new.id;
@@ -371,26 +553,26 @@ impl Workspace {
         // Before anything below can fail: cached listings hold the old base's files.
         self.changed();
 
-        // 3. Clean up. Opaque markers first, durably: a file dropped below one
-        // still in place would vanish (the marker hides N's copy).
+        // 3. Clean up. Opaque markers durably: a file dropped below one (once
+        // gone, `drop_identical` sees N's copy) would vanish if a crash brought
+        // the marker back.
         for path in &plan.stale_opaque {
             layers.markers.set(Kind::Opaque, path, false)?;
         }
         if !plan.stale_opaque.is_empty() {
             layers.markers.sync()?;
         }
-        self.remove_upper(&dropped)?;
         for path in &plan.stale_whiteouts {
             layers.markers.set(Kind::Whiteout, path, false)?;
         }
         self.changed();
         info!(
-            "workspace {}: base {old} -> {}: {} copied up, {} whited out, {} dropped, {} whiteouts dropped; {:?} ({:?} locked)",
+            "workspace {}: base {old} -> {}: {} copied up, {} whited out, {} to drop if unchanged, {} whiteouts dropped; {:?} ({:?} locked)",
             self.state.branch,
             new.id,
             plan.copied,
             plan.whited_out,
-            dropped.len(),
+            to_drop,
             plan.stale_whiteouts.len(),
             started.elapsed(),
             locked.elapsed()
@@ -447,8 +629,8 @@ impl Workspace {
                 }
                 // Upper wins under both bases.
                 Ok(_) => {
-                    if let Some(n) = n.filter(|n| !n.is_dir()) {
-                        plan.maybe_same.push((path.clone(), n.id));
+                    if n.is_some_and(|n| !n.is_dir()) {
+                        plan.maybe_same.push(path.clone());
                     }
                 }
                 // Below an upper file: hidden under both bases.
@@ -595,8 +777,32 @@ impl Workspace {
             Err(e) if not_found(&e) => return Ok(None), // dropped or replaced already
             Err(e) => return Err(e),
         };
-        Ok(matches_stored(&upper, &meta, &rec, ModeCheck::Exact)?.then(|| Seen::of(&meta)))
+        if let Some(delay) = test_hash_delay() {
+            std::thread::sleep(delay);
+        }
+        match matches_stored(&upper, &meta, &rec, ModeCheck::Exact) {
+            Ok(same) => Ok(same.then(|| Seen::of(&meta))),
+            // Removed, or replaced by another kind, while read (no lock is
+            // held): not the file seen, so not dropped.
+            Err(e)
+                if not_found(&e)
+                    || matches!(e.raw_os_error(), Some(libc::EISDIR | libc::EINVAL)) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
+}
+
+/// For tests (`GITFOLD_TEST_HASH_DELAY_MS`): how long each comparison of an
+/// upper file with a stored one is made to take, as a large file's would.
+fn test_hash_delay() -> Option<Duration> {
+    static DELAY: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *DELAY.get_or_init(|| {
+        let ms = std::env::var("GITFOLD_TEST_HASH_DELAY_MS").ok()?;
+        Some(Duration::from_millis(ms.parse().ok()?))
+    })
 }
 
 /// Flushes the file system holding `dir`.

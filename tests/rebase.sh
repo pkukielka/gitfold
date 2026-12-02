@@ -28,6 +28,12 @@ view() {
         find . -path ./.git -prune -o -type f -print0 | sort -z | xargs -0 md5sum) | md5sum
 }
 upper_files() { find "$STATE/upper" -type f -o -type l | wc -l; }
+# Waits until upper is empty: identical files are dropped after a move, by
+# the sync thread, once a second old (see `rebase`).
+upper_empty() {
+    for _ in $(seq 100); do [ "$(upper_files)" = 0 ] && return 0; sleep 0.1; done
+    return 1
+}
 clean() { [ -z "$(G status --porcelain -uall)" ] && [ -z "$(G diff-files --name-only)" ]; }
 
 mkdir -p "$MNT" "$REPO"
@@ -54,7 +60,7 @@ G add -A
 before=$(stat -c '%i %Y %Z %s %a' "$W/a.txt")
 check "commit" G commit -qm one
 check "base follows the commit" wait_base
-eq "upper emptied (committed files dropped)" 0 "$(upper_files)"
+check "upper emptied (committed files dropped)" upper_empty
 check "clean by stat alone" clean
 eq "dropped file keeps its stat" "$before" "$(stat -c '%i %Y %Z %s %a' "$W/a.txt")"
 check "deletion still shown" test ! -e "$W/del.txt"
@@ -71,7 +77,7 @@ done
 eq "commit && status && cat, 20 times" 0 "$bad"
 check "base follows" wait_base
 check "clean after the chain" clean
-eq "upper empty after the chain" 0 "$(upper_files)"
+check "upper empty after the chain" upper_empty
 
 echo "== merge with a conflict"
 base=$(cat "$STATE/base")
@@ -147,7 +153,7 @@ eq "status shows the undone commits" "A  F.txt|M  a.txt|M  dir/sub/d.txt|D  many
 check "recommit" G commit -qm recommit
 check "base follows" wait_base
 check "clean after recommit" clean
-eq "upper empty again" 0 "$(upper_files)"
+check "upper empty again" upper_empty
 
 echo "== reset --hard"
 check "reset --hard HEAD~1" G reset -q --hard HEAD~1
@@ -162,7 +168,7 @@ rm -r "$W/many"; mkdir "$W/many"; for i in $(seq 100); do echo "$i" >"$W/many/f$
 echo extra >"$W/many/new.txt"; rm "$W/many/f50.txt"
 G add -A; G commit -qm regenerated; wait_base
 check "clean after committing it" clean
-eq "upper empty again" 0 "$(upper_files)"
+check "upper empty again" upper_empty
 check "deleted file stays deleted" test ! -e "$W/many/f50.txt"
 eq "listing" 100 "$(ls "$W/many" | wc -l)"
 
@@ -251,6 +257,52 @@ unmount_fs; mount_fs
 eq "stamps survive remount" "$st" "$(stat -c '%i %Y %Z %s' "$W/a.txt")"
 check "clean after second remount" clean
 check "no sync errors logged" sh -c "! grep -q 'moving the base' '$LOG'"
+
+echo "== a large move: the workspace answers while identical files are dropped"
+R branch big
+BW=$MNT/big BS=$REPO/.git/gitfold/big
+BG() { git -C "$BW" -c user.name=t -c user.email=t@t "$@"; }
+big_base() { [ "$(cat "$BS/base" 2>/dev/null)" = "$(R rev-parse big)" ]; }
+in_upper() { find "$BS/upper/$1" -type f 2>/dev/null | wc -l; }
+# Each comparison of an upper file with the base's takes 5 ms (as a large
+# file's would): the 400 files a commit leaves take 2 s to drop.
+unmount_fs
+GITFOLD_TEST_HASH_DELAY_MS=5 mount_fs
+mkdir "$BW/bulk"; for i in $(seq 400); do echo "$i" >"$BW/bulk/f$i"; done
+BG add -A
+BG commit -qm bulk &
+commit=$!
+# Creates take the exclusive lock, and always reach the daemon.
+slowest=0
+for i in $(seq 40); do
+    t0=$(date +%s%N); echo "$i" >"$BW/probe$i"; t1=$(date +%s%N)
+    took=$(((t1 - t0) / 1000000)); [ "$took" -le "$slowest" ] || slowest=$took
+    sleep 0.1
+done
+wait $commit
+check "base follows" big_base
+check "creates there meanwhile never waited 500 ms (slowest: $slowest ms)" test "$slowest" -lt 500
+for _ in $(seq 100); do [ "$(in_upper bulk)" = 0 ] && break; sleep 0.1; done
+eq "the committed files dropped" 0 "$(in_upper bulk)"
+eq "content shown" 7 "$(cat "$BW/bulk/f7")"
+rm "$BW"/probe*
+
+echo "== files left to drop: kept across a crash"
+unmount_fs
+GITFOLD_TEST_HASH_DELAY_MS=50 mount_fs      # 400 files: 20 s to drop
+mkdir "$BW/bulk2"; for i in $(seq 400); do echo "$i" >"$BW/bulk2/f$i"; done
+BG add -A; BG commit -qm bulk2
+for _ in $(seq 100); do big_base && break; sleep 0.1; done
+check "base follows" big_base
+check "the files to drop queued" test -s "$BS/drops"
+kill -9 $PID; wait $PID 2>/dev/null
+fusermount3 -u "$MNT"
+mount_fs; ls "$BW" >/dev/null
+for _ in $(seq 100); do [ "$(in_upper bulk2)" = 0 ] && break; sleep 0.1; done
+eq "dropped after the remount" 0 "$(in_upper bulk2)"
+check "and the queue gone" test ! -e "$BS/drops"
+eq "content shown" 9 "$(cat "$BW/bulk2/f9")"
+check "clean" sh -c "[ -z \"\$(git -C '$BW' status --porcelain)\" ]"
 
 unmount_fs
 finish
