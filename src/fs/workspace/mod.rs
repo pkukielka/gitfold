@@ -56,7 +56,8 @@ use crate::state::{self, StateDir, join};
 use crate::store::{Lower, Store};
 use nodes::Nodes;
 use times::{Stamp, Times};
-use waits::Waits;
+pub use waits::{Admission, park_above};
+use waits::{Parked, Waits};
 
 /// `local` of the virtual `.git` file in the workspace root.
 pub const GITFILE_LOCAL: u64 = inode::WS_LOCAL_MASK;
@@ -110,6 +111,8 @@ pub struct Workspace {
     layers: RwLock<Layers>,
     /// The waits for `layers` (see `waited`).
     waits: Waits,
+    /// Requests parked while `layers` is taken (see `park`).
+    parked: Mutex<Parked>,
     nodes: Mutex<Nodes>,
     /// Serializes copy-ups, which writers do under a shared `layers`.
     copy_lock: Mutex<()>,
@@ -276,6 +279,7 @@ impl Workspace {
             gitfile: Arc::new(gitfile),
             layers: RwLock::new(layers),
             waits: Waits::default(),
+            parked: Mutex::default(),
             nodes: Mutex::new(Nodes::default()),
             copy_lock: Mutex::new(()),
             modes: RwLock::new(()),

@@ -9,7 +9,7 @@ use fuser::{Errno, FileAttr, FileType, INodeNo};
 use gix::objs::tree::EntryKind;
 use log::error;
 
-use super::GitFold;
+use super::Core;
 use super::offsets;
 use super::views::{Item, ViewDir};
 use super::workspace::{GITFILE_LOCAL, Obj, Read, TASKLINK_LOCAL, Workspace};
@@ -38,7 +38,7 @@ pub(super) enum Content {
     Range(Vec<u8>),
 }
 
-impl GitFold {
+impl Core {
     fn make_attr(
         &self,
         ino: u64,
