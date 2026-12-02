@@ -1,19 +1,17 @@
 #!/usr/bin/env bash
 # Write-heavy workloads in a workspace vs a plain directory on the same disk.
 # usage: bench/writes.sh <source-repo>   (e.g. ~/work/spark)
-# Uses /tmp/gf-wb (a scratch clone, its mount, and a native directory); removes
-# it at the end unless KEEP=1. Prints milliseconds for two runs of each.
+# Uses a scratch directory /tmp/gf-writes.XXXXXX (a clone, its mount, and a
+# native directory; tests/lib.sh makes it and removes it at the end unless
+# KEEP=1). Prints milliseconds for two runs of each.
 set -euo pipefail
 
 SRC=$(realpath "$1")
 BIN=$(realpath "$(dirname "$0")/../target/release/gitfold")
-T=/tmp/gf-wb
-REPO=$T/repo
-MNT=$T/mnt
-NATIVE=$T/native
-LOG=$T/log
+NAME=writes
 . "$(dirname "$0")/../tests/lib.sh"
-rm -rf "$T"; mkdir -p "$MNT" "$NATIVE"
+NATIVE=$T/native
+mkdir -p "$MNT" "$NATIVE"
 git clone -q "$SRC" "$REPO"
 git -C "$REPO" branch w
 mount_fs
@@ -57,4 +55,3 @@ run "cp -r sql/ ($(git -C "$REPO" ls-files sql | wc -l) files)" copydir
 run "append to 1000 files" append
 
 unmount_fs
-[ -n "${KEEP:-}" ] || rm -rf "$T"
