@@ -28,6 +28,7 @@ pub(in crate::fs) mod nodes;
 mod reads;
 mod rebase;
 mod times;
+mod waits;
 mod write;
 
 use std::collections::{HashMap, HashSet};
@@ -55,6 +56,7 @@ use crate::state::{self, StateDir, join};
 use crate::store::{Lower, Store};
 use nodes::Nodes;
 use times::{Stamp, Times};
+use waits::Waits;
 
 /// `local` of the virtual `.git` file in the workspace root.
 pub const GITFILE_LOCAL: u64 = inode::WS_LOCAL_MASK;
@@ -103,8 +105,11 @@ pub struct Workspace {
     /// Content of the virtual `.git` file in the workspace root.
     pub gitfile: Arc<Vec<u8>>,
     /// Everything the merged view is computed from but upper; also the lock
-    /// every mutation takes exclusively and every read shared.
+    /// every mutation takes exclusively and every read shared, taken through
+    /// `shared` and `exclusive`, which time the waits.
     layers: RwLock<Layers>,
+    /// The waits for `layers` (see `waited`).
+    waits: Waits,
     nodes: Mutex<Nodes>,
     /// Serializes copy-ups, which writers do under a shared `layers`.
     copy_lock: Mutex<()>,
@@ -270,6 +275,7 @@ impl Workspace {
             rebase_failed: AtomicBool::new(true),
             gitfile: Arc::new(gitfile),
             layers: RwLock::new(layers),
+            waits: Waits::default(),
             nodes: Mutex::new(Nodes::default()),
             copy_lock: Mutex::new(()),
             modes: RwLock::new(()),
@@ -323,7 +329,7 @@ impl Workspace {
 
     /// The base commit and its tree.
     pub fn base(&self) -> (ObjectId, u32) {
-        let layers = self.layers.read();
+        let layers = self.shared();
         (layers.base, layers.base_tree)
     }
 
@@ -380,7 +386,7 @@ impl Workspace {
 
     /// The object of node `local` (0: the workspace directory).
     pub fn resolve_local(&self, store: &Store, local: u64) -> Result<Obj, Errno> {
-        let layers = self.layers.read();
+        let layers = self.shared();
         let path = self.path(local)?;
         self.resolve_in(store, &layers, &path)
     }
@@ -388,7 +394,7 @@ impl Workspace {
     /// Looks up `name` in directory `parent` (the adapter answers the root's
     /// `.git`) and counts the kernel's reference; returns its local id and object.
     pub fn lookup(&self, store: &Store, parent: u64, name: &[u8]) -> Result<(u64, Obj), Errno> {
-        let layers = self.layers.read();
+        let layers = self.shared();
         let dir = self.path(parent)?;
         let obj = self.resolve_in(store, &layers, &join(&dir, name))?;
         Ok((self.nodes.lock().claim(parent, name, &dir), obj))
@@ -410,7 +416,7 @@ impl Workspace {
         local: u64,
         f: impl FnOnce(&Page) -> R,
     ) -> Result<R, Errno> {
-        let layers = self.layers.read();
+        let layers = self.shared();
         // Read before building: a copy-up (which runs under the read lock too)
         // finishing mid-build bumps it, so that listing is cached as stale.
         let generation = self.generation.load(Ordering::Acquire);
@@ -509,7 +515,7 @@ impl Workspace {
     /// caller's cache. Holds `layers` throughout, so a concurrent rename can't
     /// substitute another file's bytes (which the kernel would then cache).
     pub fn read(&self, store: &Store, local: u64, offset: u64, size: u32) -> Result<Read, Errno> {
-        let layers = self.layers.read();
+        let layers = self.shared();
         let path = self.path(local)?;
         match self.resolve_in(store, &layers, &path)? {
             Obj::Upper(meta) if meta.is_file() => {
@@ -532,7 +538,7 @@ impl Workspace {
 
     /// The target of symlink `local` (upper bytes, or the lower file id).
     pub fn readlink(&self, store: &Store, local: u64) -> Result<Read, Errno> {
-        let layers = self.layers.read();
+        let layers = self.shared();
         let path = self.path(local)?;
         match self.resolve_in(store, &layers, &path)? {
             Obj::Upper(_) => {
@@ -549,7 +555,7 @@ impl Workspace {
     /// Copies this open workspace's state into `dst` (see `copy_state_dir`),
     /// with every write through the mount held off meanwhile.
     pub fn copy_state(&self, dst: &Path) -> Result<()> {
-        let mut layers = self.layers.write();
+        let mut layers = self.exclusive();
         // Copy-ups write under a shared `layers`; none is half-done now.
         layers.times.save()?;
         layers.markers.sync()?;

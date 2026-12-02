@@ -304,5 +304,18 @@ check "and the queue gone" test ! -e "$BS/drops"
 eq "content shown" 9 "$(cat "$BW/bulk2/f9")"
 check "clean" sh -c "[ -z \"\$(git -C '$BW' status --porcelain)\" ]"
 
+echo "== a long hold of a workspace is logged"
 unmount_fs
+from=$(wc -l <"$LOG")
+logged() { tail -n +"$((from + 1))" "$LOG" | grep -q "$1"; }   # since this section
+GITFOLD_TEST_MOVE_DELAY_MS=6000 mount_fs   # a move holds the lock 6 s longer
+echo w >>"$BW/bulk/f1"; BG commit -qam slow
+sleep 2                                    # the move started (polled every second)
+echo p >"$BW/probe"                        # a create: waits for it, 4 s or more
+for _ in $(seq 100); do big_base && break; sleep 0.1; done
+check "a wait over a second logged" logged "workspace big: a request waited [0-9.]* s for the workspace"
+check "the move's phases logged" logged "workspace big: base .* locked: .* preparing, .* syncing"
+rm "$BW/probe"
+unmount_fs
+check "and summed up at unmount" logged "workspace big: [0-9]* requests waited over 1 s for the workspace"
 finish

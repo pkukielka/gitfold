@@ -200,7 +200,7 @@ impl Workspace {
     }
 
     pub fn write(&self, store: &Store, local: u64, offset: u64, data: &[u8]) -> Result<u32, Errno> {
-        let layers = self.layers.read();
+        let layers = self.shared();
         let path = self.path(local)?;
         self.touch(&path);
         // A copy-up turns a lower entry into an upper one, even if the write then
@@ -223,7 +223,7 @@ impl Workspace {
 
     /// Flushes an upper file to stable storage (lower content is in git already).
     pub fn fsync(&self, store: &Store, local: u64) -> Result<(), Errno> {
-        let layers = self.layers.read();
+        let layers = self.shared();
         let path = self.path(local)?;
         if let Obj::Upper(meta) = self.resolve_in(store, &layers, &path)?
             && meta.is_file()
@@ -246,7 +246,7 @@ impl Workspace {
         if mode.is_none() && size.is_none() && atime.is_none() && mtime.is_none() {
             return Ok(());
         }
-        let layers = self.layers.read();
+        let layers = self.shared();
         let path = self.path(local)?;
         self.touch(&path);
         if self.copy_up(store, &layers, &path, size == Some(0))? {
@@ -311,7 +311,7 @@ impl Workspace {
         name: &[u8],
         make: impl FnOnce(&Path) -> io::Result<Metadata>,
     ) -> Result<(u64, Obj), Errno> {
-        let mut layers = self.layers.write();
+        let mut layers = self.exclusive();
         let parent_path = self.path(parent)?;
         let path = self.new_entry_path(store, &layers, &parent_path, parent, name)?;
         let upper = self.upper_path(&path);
@@ -383,7 +383,7 @@ impl Workspace {
         if self.is_virtual(parent, name) {
             return Err(Errno::EPERM);
         }
-        let mut layers = self.layers.write();
+        let mut layers = self.exclusive();
         let path = join(&self.path(parent)?, name);
         let obj = self.resolve_in(store, &layers, &path)?;
         if obj.is_dir() != dir {
@@ -559,7 +559,7 @@ impl Workspace {
         if self.is_virtual(parent, name) || self.is_virtual(new_parent, new_name) {
             return Err(Errno::EPERM);
         }
-        let mut layers = self.layers.write();
+        let mut layers = self.exclusive();
         let src = join(&self.path(parent)?, name);
         let dst_parent = self.path(new_parent)?;
         let dst = join(&dst_parent, new_name);

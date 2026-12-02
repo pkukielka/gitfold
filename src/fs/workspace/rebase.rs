@@ -80,6 +80,9 @@ const DROP_BATCH: usize = 256;
 /// How long one `sync` drops queued files (`drop_queued`) before going on.
 const DROP_BUDGET: Duration = Duration::from_secs(2);
 
+/// A drain of the queue still going is logged this often.
+const DROP_LOG_EVERY: Duration = Duration::from_secs(30);
+
 /// The queue of files to drop persisted at `path` (see `queue_drops`).
 pub(super) fn read_drops(path: &std::path::Path) -> io::Result<Drops> {
     let queue: VecDeque<_> = match fs::read(path) {
@@ -94,6 +97,8 @@ pub(super) fn read_drops(path: &std::path::Path) -> io::Result<Drops> {
         in_file: queue.len(),
         queue,
         busy: false,
+        dropped: 0,
+        logged: None,
     })
 }
 
@@ -105,6 +110,10 @@ pub(super) struct Drops {
     in_file: usize,
     /// A `drop_queued` runs.
     busy: bool,
+    /// Files dropped since the queue was last empty, and when that was last
+    /// logged (a long drain is logged as it goes).
+    dropped: usize,
+    logged: Option<Instant>,
 }
 
 impl Drops {
@@ -208,6 +217,7 @@ impl Workspace {
     /// or hanging remote doesn't hold up the unmount; a base whose tip isn't
     /// here stays behind, for the next mount or `remove` to catch up.
     pub fn sync_at_unmount(&self, store: &Store) -> Result<()> {
+        self.log_waits();
         self.sync_with(store, false)
     }
 
@@ -217,7 +227,7 @@ impl Workspace {
             return Ok(());
         }
         let tip = git::branch_tip(&self.state.branch)?;
-        let base = self.layers.read().base;
+        let base = self.shared().base;
         let moved = tip.id != base;
         let (own, recorded) = self.own_commits(moved);
         let rebased = if moved {
@@ -298,7 +308,7 @@ impl Workspace {
 
     /// Points `refs/gitfold/<id>` at the base, unless it was already set to it.
     pub fn pin_base(&self) -> Result<()> {
-        let base = self.layers.read().base;
+        let base = self.shared().base;
         let mut pinned = self.pinned.lock();
         if *pinned != Some(base) {
             if git::resolve(&self.state.pin_ref()).map_or(true, |c| c.id != base) {
@@ -379,13 +389,23 @@ impl Workspace {
         }
         let mut drops = self.drops.lock();
         drops.queue.extend(later);
-        log::debug!(
-            "workspace {}: {dropped} queued files dropped, {} left",
-            self.state.branch,
-            drops.queue.len()
-        );
-        if drops.queue.is_empty() && dropped > 0 {
-            info!("workspace {}: queued files dropped", self.state.branch);
+        drops.dropped += dropped;
+        let left = drops.queue.len();
+        if left == 0 {
+            if drops.dropped > 0 {
+                info!(
+                    "workspace {}: queued files dropped ({} identical to the base)",
+                    self.state.branch, drops.dropped
+                );
+            }
+            drops.dropped = 0;
+            drops.logged = None;
+        } else if drops.logged.is_none_or(|at| at.elapsed() >= DROP_LOG_EVERY) {
+            info!(
+                "workspace {}: dropping queued files: {} dropped, {left} left",
+                self.state.branch, drops.dropped
+            );
+            drops.logged = Some(Instant::now());
         }
         let persisted = drops.persist(&self.state.drops());
         drops.busy = false;
@@ -424,7 +444,7 @@ impl Workspace {
     fn drop_identical(&self, store: &Store, paths: &[Vec<u8>]) -> Result<(usize, Vec<Vec<u8>>)> {
         // Which base file each shows over.
         let lower: Vec<_> = {
-            let layers = self.layers.read();
+            let layers = self.shared();
             (paths.iter())
                 .filter_map(|path| match self.visible_lower(store, &layers, path) {
                     Some(Lower::File(file_id)) => Some((path, file_id)),
@@ -453,7 +473,7 @@ impl Workspace {
             return Ok((0, later));
         }
         // Drop those still as they were when read.
-        let mut layers = self.layers.write();
+        let mut layers = self.exclusive();
         let mut dropped = Vec::new();
         for (path, file_id, seen) in same {
             let unchanged = matches!(
@@ -505,11 +525,14 @@ impl Workspace {
         if !self.git_idle() || tip.id != new.id {
             return Ok(());
         }
-        let mut layers = self.layers.write();
+        let mut layers = self.exclusive();
         let locked = Instant::now();
         let old = layers.base;
         if old == new.id {
             return Ok(());
+        }
+        if let Some(delay) = test_move_delay() {
+            std::thread::sleep(delay);
         }
         // 1. Prepare.
         let mut plan = Plan::default();
@@ -530,6 +553,7 @@ impl Workspace {
             self.changed();
         }
         prepared?;
+        let preparing = locked.elapsed();
         if plan.markers_changed {
             layers.markers.sync()?;
         }
@@ -541,6 +565,7 @@ impl Workspace {
         } else {
             self.sync_created(&plan.created)?;
         }
+        let syncing = locked.elapsed() - preparing;
 
         // 2. Switch. The queue before the base: entries are checked against
         // the base shown when they are dropped, whichever that is.
@@ -567,7 +592,7 @@ impl Workspace {
         }
         self.changed();
         info!(
-            "workspace {}: base {old} -> {}: {} copied up, {} whited out, {} to drop if unchanged, {} whiteouts dropped; {:?} ({:?} locked)",
+            "workspace {}: base {old} -> {}: {} copied up, {} whited out, {} to drop if unchanged, {} whiteouts dropped; {:?} ({:?} locked: {:?} preparing, {:?} syncing)",
             self.state.branch,
             new.id,
             plan.copied,
@@ -575,7 +600,9 @@ impl Workspace {
             to_drop,
             plan.stale_whiteouts.len(),
             started.elapsed(),
-            locked.elapsed()
+            locked.elapsed(),
+            preparing,
+            syncing
         );
         Ok(())
     }
@@ -799,10 +826,19 @@ impl Workspace {
 /// upper file with a stored one is made to take, as a large file's would.
 fn test_hash_delay() -> Option<Duration> {
     static DELAY: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
-    *DELAY.get_or_init(|| {
-        let ms = std::env::var("GITFOLD_TEST_HASH_DELAY_MS").ok()?;
-        Some(Duration::from_millis(ms.parse().ok()?))
-    })
+    *DELAY.get_or_init(|| test_delay("GITFOLD_TEST_HASH_DELAY_MS"))
+}
+
+/// For tests (`GITFOLD_TEST_MOVE_DELAY_MS`): how long a base move is made to
+/// hold the lock longer, as a large one would.
+fn test_move_delay() -> Option<Duration> {
+    static DELAY: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *DELAY.get_or_init(|| test_delay("GITFOLD_TEST_MOVE_DELAY_MS"))
+}
+
+fn test_delay(var: &str) -> Option<Duration> {
+    let ms = std::env::var(var).ok()?;
+    Some(Duration::from_millis(ms.parse().ok()?))
 }
 
 /// Flushes the file system holding `dir`.
