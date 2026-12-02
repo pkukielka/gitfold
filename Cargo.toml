@@ -1,6 +1,6 @@
 [package]
 name = "gitfold"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 # What the code needs (AtomicUsize::try_update, 1.95; the dependencies need
 # 1.93 at most, rable); README "Requirements". Clippy checks it, in CI too
