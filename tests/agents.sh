@@ -332,6 +332,8 @@ check "  one also built on another branch (not the root): said in a note" sh -c 
 R config branch.worktree-w9.gitfoldParent refs/heads/st
 check "  built on its creator: no note (its place says it)" sh -c \
     "! '$BIN' -C '$REPO' list --by-creator | grep 'worktree-w9 ' | grep -q 'built on'"
+check "list --json: both relations, for tools to build either tree" sh -c \
+    "'$BIN' -C '$REPO' list --json | grep -qF '\"branch\":\"worktree-w9\",\"workspace\":true,\"path\":\"$MNT/worktree-w9\",\"parent\":\"st\",\"follows\":true,\"creator\":\"st\",'"
 R config --unset branch.worktree-w9.gitfoldParent
 R config branch.worktree-w11.gitfoldCreatedIn st   # left by a branch of that name deleted
 create "$MNT" w11 >/dev/null 2>&1

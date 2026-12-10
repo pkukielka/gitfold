@@ -197,6 +197,12 @@ impl Core {
         self.workspaces.clone()
     }
 
+    /// The object store, its trees shared by the mount's views (and by
+    /// `gitfold list`'s counts).
+    pub fn store(&self) -> Arc<Store> {
+        self.store.clone()
+    }
+
     /// What removes workspaces and snapshots while mounted.
     pub fn removal(&self) -> Removal {
         Removal {

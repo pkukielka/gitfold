@@ -163,9 +163,18 @@ impl StateDir {
 
 /// The changes of the workspace stored in `state`.
 pub fn status(store: &Store, state: &StateDir) -> Result<Status> {
+    status_with(store, state, true)
+}
+
+/// `status`, its base's tree fetched if missing (a partial clone) when
+/// `fetch`, else failing (`git::Missing`).
+fn status_with(store: &Store, state: &StateDir, fetch: bool) -> Result<Status> {
     let common_dir = &state.common_dir;
     let base = state.read_base()?;
-    let tree = store.load_tree(base.tree)?;
+    let tree = match fetch {
+        true => store.load_tree(base.tree)?,
+        false => store.load_tree_local(base.tree)?,
+    };
     let (whiteouts, opaque) = Markers::read(&state.markers())?;
     let upper = state.upper();
     let mut buf = Vec::new();
@@ -440,5 +449,108 @@ fn all_below(store: &Store, path: &[u8], lower: Lower, out: &mut BTreeSet<Vec<u8
         Lower::Gitlink | Lower::File(_) => {
             out.insert(path.to_vec());
         }
+    }
+}
+
+/// What `gitfold list` shows of a workspace's changes (see `Status`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Counts {
+    pub changed: usize,
+    pub deleted: usize,
+    pub ignored: usize,
+    pub newest: Option<SystemTime>,
+}
+
+/// The counts of the workspace stored in `state`, without fetching (a base
+/// not all here, in a partial clone, fails).
+pub fn counts(store: &Store, state: &StateDir) -> Result<Counts> {
+    let s = status_with(store, state, false)?;
+    Ok(Counts {
+        changed: s.changed.len(),
+        deleted: s.deleted.len(),
+        ignored: s.ignored,
+        newest: s.newest,
+    })
+}
+
+/// The daemon's answer to `gitfold list` (`Request::Counts`), a line a
+/// workspace (branch names hold no tab or newline): `branch TAB changed TAB
+/// deleted TAB ignored TAB newest` (nanoseconds since the epoch, `-` for
+/// none), or `branch TAB ! TAB why` for one it can't count.
+pub fn report_line(branch: &str, counts: &std::result::Result<Counts, String>) -> String {
+    match counts {
+        Ok(c) => {
+            let newest = c
+                .newest
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
+            let newest = newest.map_or("-".to_string(), |d| d.as_nanos().to_string());
+            format!(
+                "{branch}\t{}\t{}\t{}\t{newest}\n",
+                c.changed, c.deleted, c.ignored
+            )
+        }
+        Err(why) => format!("{branch}\t!\t{}\n", why.replace(['\t', '\n'], " ")),
+    }
+}
+
+/// The counts in `report` (lines of `report_line`), by branch; lines it
+/// can't read left out.
+pub fn parse_counts(report: &str) -> HashMap<String, std::result::Result<Counts, String>> {
+    let line = |line: &str| {
+        let fields: Vec<_> = line.split('\t').collect();
+        let counts = match fields[..] {
+            [_, "!", why] => Err(why.to_string()),
+            [_, changed, deleted, ignored, newest] => {
+                let newest = match newest {
+                    "-" => None,
+                    nanos => {
+                        let nanos: u64 = nanos.parse().ok()?;
+                        Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(nanos))
+                    }
+                };
+                Ok(Counts {
+                    changed: changed.parse().ok()?,
+                    deleted: deleted.parse().ok()?,
+                    ignored: ignored.parse().ok()?,
+                    newest,
+                })
+            }
+            _ => return None,
+        };
+        Some((fields[0].to_string(), counts))
+    };
+    report.lines().filter_map(line).collect()
+}
+
+#[cfg(test)]
+mod counts_tests {
+    use super::*;
+
+    /// A report reads back as written, a workspace that couldn't be counted
+    /// with why; a line it can't read is left out.
+    #[test]
+    fn report_round_trip() {
+        let at = SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(1_700_000_000_123);
+        let a = Counts {
+            changed: 3,
+            deleted: 1,
+            ignored: 7,
+            newest: Some(at),
+        };
+        let b = Counts {
+            changed: 0,
+            deleted: 0,
+            ignored: 0,
+            newest: None,
+        };
+        let report = report_line("feature/a", &Ok(a.clone()))
+            + &report_line("b", &Ok(b.clone()))
+            + &report_line("c", &Err("objects missing\there".to_string()))
+            + "broken line\n";
+        let counts = parse_counts(&report);
+        assert_eq!(counts.len(), 3);
+        assert_eq!(counts["feature/a"], Ok(a));
+        assert_eq!(counts["b"], Ok(b));
+        assert_eq!(counts["c"], Err("objects missing here".to_string()));
     }
 }

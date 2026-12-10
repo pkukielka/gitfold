@@ -329,10 +329,13 @@ changing a file: `gitfold changes -- <PATH>...` (one line per branch,
 - **Watching them:** `gitfold list` shows each workspace's changed, deleted and
   ignored file counts, and how long ago it last changed (a file or a commit):
   an agent idle for long stands out, and the tree of branches built on
-  branches. `--stat` adds line totals; `--by-creator` nests each subagent's
-  workspace under the one whose session made it instead.
-  `gitfold changes <BRANCH>` shows one's changed paths. All read stored
-  state, so polling many workspaces is cheap.
+  branches. The mount works the counts out in the background (at most 30 s
+  old; `-` for a moment after mounting, or after a while without `list`: run
+  it again); unmounted they show `-` unless you add `--counts` (slow on a
+  large repository). `--stat` adds line
+  totals; `--by-creator` nests each subagent's workspace under the one whose
+  session made it instead. `gitfold changes <BRANCH>` shows one's changed
+  paths. All read stored state, so polling many workspaces is cheap.
 - **Is the work stale, or colliding?** `gitfold overlaps` (inside a workspace, or
   `gitfold overlaps <BRANCH>`) lists paths the workspace changed (`W`) or read (`R`) that its
   remote's default branch (`origin/HEAD`, else `main`) changed since they

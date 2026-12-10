@@ -300,8 +300,19 @@ how many files each workspace has changed and deleted, and how many ignored
 files (build output) it holds, how long ago it last changed (`last`: a file
 written, created or deleted, or a commit; a stalled agent stands out), with a
 note if its branch was deleted or its base is behind the branch tip (unmounted:
-mount once to update it; mounted, the mount catches up); `--stat` adds the
-lines added and removed in total, reading every changed file. It shows the
+mount once to update it; mounted, the mount catches up). The counts come from
+the mounted gitfold, which works them out in the background while `list` is
+run (at most every 3 s), keeping the base trees it loads: they may be a few
+seconds old, never more than 30 s; right after mounting, or after a while
+without `list`, they show `-` until counted again (said on stderr), which
+takes seconds the first time on a large repository. Ignored files are as the
+mount's own
+environment (`core.excludesFile`, `$XDG_CONFIG_HOME`) has them. One it can't
+count (a partial clone missing objects) shows `-` with a note saying why.
+Unmounted (or with a mount too old to tell them) they show `-`, and `gitfold
+list --counts` works them out itself, loading each workspace's base tree
+(seconds on a large repository). `--stat` adds the lines added and removed in
+total, reading every changed file (with `--counts`). It shows the
 tree of branches too: each branch under its parent (`└─`; the main branch's
 children at the top), branches without a workspace only if they have a parent
 or children, whether each follows its parent (`follow`: on or off), and a note
@@ -312,7 +323,15 @@ or `api landed in main`) or `parent gone`. `gitfold list --by-creator`
 nests by who made each workspace instead: a Claude Code worktree made from a
 session in a workspace (a subagent's, with `isolation: worktree`) under that
 workspace, whatever it is built on (its notes say `built on api` when it is
-built on a branch other than its creator). `gitfold changes
+built on a branch other than its creator). `gitfold list --json` prints one
+JSON object a line instead, for tools: `branch`, `workspace` (whether it has
+one), `path` (when mounted), `parent` (a local branch's name, else the full
+ref, e.g. `refs/remotes/origin/main`) and `follows`, `creator`, `base` (the
+full id), `changed`, `deleted` and `ignored` (`null` when not counted), `last`
+(seconds since the epoch), `status` (what its agent says) and `notes`, with
+`added` and `removed` under `--stat` and `error` for a workspace that can't be
+read; either tree can be built from `parent` or `creator` (`jq -r
+'select(.creator == "lead") | .branch'`). `gitfold changes
 [<BRANCH>]` lists one workspace's uncommitted changes against its base,
 untracked files included and whatever is staged, as `git add -A` and `git diff
 --cached --name-status` would (`A`, `M`, `D` and the path, quoted as git quotes

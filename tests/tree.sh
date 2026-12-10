@@ -811,6 +811,8 @@ eq "under their parents, following on or off; the root's children at the top; no
 side|-|-|-|-|-|on" "$(rows)"
 "$BIN" -C "$REPO" branch ws --parent api >/dev/null
 mount_fs; ls "$MNT/ws" "$MNT/lone" >/dev/null; echo new >"$MNT/ws/n.txt"
+# The mount counts in the background: until then `-`.
+for _ in $(seq 100); do row ws | grep -q '^└─ ws|1|' && break; sleep 0.1; done
 eq "  a workspace: its columns as before, in the tree" "└─ ws 1 0 0 on" "$(row ws | awk -F'|' '{ print $1, $2, $3, $4, $7 }')"
 eq "  a workspace without a parent: no following" "lone 0 none" "$(row lone | awk -F'|' '{ print $1, $2, ($7 == "" ? "none" : $7) }')"
 rm "$MNT/ws/n.txt"; unmount_fs
