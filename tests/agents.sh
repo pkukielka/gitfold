@@ -257,6 +257,9 @@ check "gitfold.inbox names it" test -n "$(ls "$IB/mail")"
 }
 
 claude_code_worktree_hooks() {
+# Claude Code's user settings: none (the user's own `worktree.baseRef` would
+# change where worktrees start).
+export CLAUDE_CONFIG_DIR=$T/claude-config
 create() { printf '{"session_id":"s","cwd":"%s","hook_event_name":"WorktreeCreate","name":"%s"}' "$1" "$2" | "$BIN" branch --claude-hook worktree-create; }
 # As Claude Code runs it: the hook itself is the process in the worktree (exec,
 # no timeout wrapper, which would stay in it).
@@ -275,7 +278,64 @@ eq "mounted: a workspace of worktree-w2, its path alone on stdout" "0 $MNT/workt
 eq "  again: the same one" "$out" "$(create "$REPO" w2 2>/dev/null)"
 eq "named like a branch: still its own (worktree-main)" "$MNT/worktree-main" "$(create "$REPO" main 2>/dev/null)"
 echo s >"$MNT/st/s.txt"; G "$MNT/st" add s.txt; G "$MNT/st" commit -qm s
-eq "from a session in a workspace: from its HEAD" "$(R rev-parse st)" "$(G "$(create "$MNT/st/d" w3 2>/dev/null)" rev-parse HEAD)"
+eq "from a session in a workspace, no origin/HEAD: from its HEAD" "$(R rev-parse st)" "$(G "$(create "$MNT/st/d" w3 2>/dev/null)" rev-parse HEAD)"
+eq "  made there: its creator recorded" "st" "$(R config branch.worktree-w3.gitfoldCreatedIn)"
+check "  not its parent" fails R config branch.worktree-w3.gitfoldParent
+R update-ref refs/remotes/origin/main "$(R rev-parse main)"
+R symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+out=$(create "$MNT/st/d" w9 2>/dev/null)
+eq "with origin/HEAD: from it, as Claude Code (worktree.baseRef \"fresh\")" "$(R rev-parse main)" "$(G "$out" rev-parse HEAD)"
+check "  not tracking it" fails R config branch.worktree-w9.remote
+# As Claude Code reads its settings: the project's local ones at the main
+# checkout's root (not the worktree's), its shared ones in the session's
+# directory.
+head='{ "worktree": { "baseRef": "head" } }'
+mkdir -p "$REPO/.claude" "$MNT/st/.claude" "$MNT/st/d/.claude"
+echo "$head" >"$REPO/.claude/settings.local.json"
+eq "  baseRef \"head\" in the main checkout's local settings: from the session's HEAD" \
+    "$(R rev-parse st)" "$(G "$(create "$MNT/st/d" w10 2>/dev/null)" rev-parse HEAD)"
+rm "$REPO/.claude/settings.local.json"
+echo "$head" >"$MNT/st/d/.claude/settings.json"
+eq "  in the shared settings of the session's directory: so too" \
+    "$(R rev-parse st)" "$(G "$(create "$MNT/st/d" w12 2>/dev/null)" rev-parse HEAD)"
+rm "$MNT/st/d/.claude/settings.json"
+echo "$head" >"$MNT/st/.claude/settings.local.json"
+eq "  in the worktree's own local settings: not read, as by Claude Code" \
+    "$(R rev-parse main)" "$(G "$(create "$MNT/st/d" w13 2>/dev/null)" rev-parse HEAD)"
+rm -r "$REPO/.claude" "$MNT/st/.claude" "$MNT/st/d/.claude"
+R symbolic-ref -d refs/remotes/origin/HEAD; R update-ref -d refs/remotes/origin/main
+# A real remote, ahead of what was last fetched (st's commit on its main).
+git init -q --bare "$T/origin.git"
+R push -q "$T/origin.git" st:refs/heads/main
+R remote add origin "$T/origin.git"
+R update-ref refs/remotes/origin/main "$(R rev-parse main)"
+R symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+rm -f "$COMMON/FETCH_HEAD"
+eq "not fetched today: fetched first, then from origin/HEAD, as Claude Code" \
+    "$(R rev-parse st) $(R rev-parse st)" \
+    "$(G "$(create "$MNT/st/d" w14 2>/dev/null)" rev-parse HEAD) $(R rev-parse origin/main)"
+R update-ref refs/remotes/origin/main "$(R rev-parse main)"
+eq "  fetched today: not again, from origin/HEAD as it is" \
+    "$(R rev-parse main)" "$(G "$(create "$MNT/st/d" w15 2>/dev/null)" rev-parse HEAD)"
+R remote remove origin
+# The branch column of `gitfold list` and its arguments, rows joined by `|`.
+names() { "$BIN" -C "$REPO" list "$@" | awk 'NR > 1 { print ($1 == "└─" ? $1 " " $2 : $1) }' | paste -sd'|'; }
+eq "list: by parent, all at the top" \
+    "st|worktree-main|worktree-w10|worktree-w12|worktree-w13|worktree-w14|worktree-w15|worktree-w2|worktree-w3|worktree-w9" \
+    "$(names)"
+eq "  --by-creator: under st, the workspace their session was in" \
+    "st|└─ worktree-w10|└─ worktree-w12|└─ worktree-w13|└─ worktree-w14|└─ worktree-w15|└─ worktree-w3|└─ worktree-w9|worktree-main|worktree-w2" \
+    "$(names --by-creator)"
+R config branch.worktree-w9.gitfoldParent refs/heads/worktree-w2
+check "  one also built on another branch (not the root): said in a note" sh -c \
+    "'$BIN' -C '$REPO' list --by-creator | grep 'worktree-w9 ' | grep -q 'built on worktree-w2'"
+R config branch.worktree-w9.gitfoldParent refs/heads/st
+check "  built on its creator: no note (its place says it)" sh -c \
+    "! '$BIN' -C '$REPO' list --by-creator | grep 'worktree-w9 ' | grep -q 'built on'"
+R config --unset branch.worktree-w9.gitfoldParent
+R config branch.worktree-w11.gitfoldCreatedIn st   # left by a branch of that name deleted
+create "$MNT" w11 >/dev/null 2>&1
+check "made from no workspace: no creator, not one left over" fails R config branch.worktree-w11.gitfoldCreatedIn
 for at in "w7 $MNT" "w8 $MNT/@live/st"; do
     name=${at%% *} dir=${at#* }
     eq "from a session at ${dir#"$MNT"}/ of the mount: a workspace, from the repository's HEAD" "0 $MNT/worktree-$name $(R rev-parse HEAD)" "$(out=$(create "$dir" "$name" 2>&1); echo "$? $out $(G "$out" rev-parse HEAD 2>&1)")"
@@ -352,6 +412,13 @@ eq "  the worktree hooks: a git worktree, as Claude Code makes" "$T/plain/.claud
 (cd "$out" && exec env PATH="$nogf" "$L" remove --claude-hook worktree-remove <<<"{\"worktree_path\":\"$out\"}" >/dev/null 2>&1)
 eq "    and removed" "no" "$([ -e "$out" ] && echo yes || echo no)"
 eq "    an unreadable path: an error, not done" "1" "$( (echo '{}' | PATH=$nogf "$L" remove --claude-hook worktree-remove) >/dev/null 2>&1; echo $?)"
+G "$T/plain" update-ref refs/remotes/origin/main HEAD
+G "$T/plain" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+G "$T/plain" commit -q --allow-empty -m later
+out=$(printf '{"hook_event_name":"WorktreeCreate","cwd":"%s","name":"p3"}' "$T/plain" |
+    PATH=$nogf CLAUDE_CONFIG_DIR=$T/claude-config "$L" branch --claude-hook worktree-create 2>/dev/null)
+eq "    with origin/HEAD: from it, not tracking it, as Claude Code" "$(G "$T/plain" rev-parse origin/HEAD) no" \
+    "$(G "$out" rev-parse HEAD) $(G "$T/plain" config branch.worktree-p3.remote >/dev/null && echo yes || echo no)"
 mkdir -p "$COMMON/gitfold"
 out=$(printf '{"hook_event_name":"WorktreeCreate","cwd":"%s","name":"p2"}' "$REPO" | PATH=$nogf "$L" branch --claude-hook worktree-create 2>&1); rc=$?
 eq "    in a repository used with gitfold: refused" "1 yes" "$rc $(grep -q "used with gitfold" <<<"$out" && echo yes)"

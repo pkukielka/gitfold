@@ -385,20 +385,25 @@ fn last_change(state: &StateDir, s: &status::Status, task: &TaskDir) -> Option<S
 /// with the tree of branches (spec section 8): each branch under its parent,
 /// whether it follows it, and a note when something needs doing.
 pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
-    let ListArgs { stat } = args;
+    let ListArgs { stat, by_creator } = args;
     let common_dir = git::init(repo)?;
     // The tree is extra: a config it can't read doesn't hide the workspaces.
     let tree = Tree::read(&common_dir).unwrap_or_else(|e| {
         log::warn!("the tree of branches: {e:#}");
         Tree::default()
     });
-    let rows = rows(&tree, state::list(&common_dir)?);
+    let local = settings::Local::read(&common_dir);
+    let workspaces = state::list(&common_dir)?;
+    let creators = local.creators();
+    let rows = match by_creator {
+        true => rows_by_creator(&creators, workspaces),
+        false => rows(&tree, workspaces),
+    };
     if rows.is_empty() {
         outln!("no workspaces")?;
         return Ok(());
     }
     let store = Store::default();
-    let local = settings::Local::read(&common_dir);
     let mounted = mount_table::mounted(&common_dir);
     let lines = match stat {
         true => format!(" {:>8} {:>8}", "+lines", "-lines"),
@@ -429,6 +434,14 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
             None => "",
         };
         let mut notes = tree_notes(&common_dir, &tree, &local, &branch);
+        // Shown under its creator: what it is built on, said, unless that is
+        // its creator, as its place says already.
+        if by_creator
+            && let Some(parent) = up(&tree, &branch)
+            && creators.get(&branch).map(String::as_str) != Some(parent)
+        {
+            notes.insert(0, format!("built on {parent}"));
+        }
         // A branch without a workspace: its tree columns only.
         let (mut counts, mut base, mut last, mut task) = (
             ["-".to_string(), "-".into(), "-".into()],
@@ -488,28 +501,53 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
 }
 
 /// The branches `gitfold list` shows, in order, each with how deep it sits
-/// in the tree and its workspace: the workspaces, and the branches with a
-/// parent or children (never every branch). Each sits under its parent;
-/// the root's children, and branches whose parent isn't shown or is gone,
-/// at the top.
+/// and its workspace: the workspaces, and the branches with a parent or
+/// children (never every branch). Each sits under its parent; the root's
+/// children, and branches whose parent isn't shown or is gone, at the top.
 fn rows(
     tree: &Tree,
     workspaces: Vec<state::Stored>,
 ) -> Vec<(usize, String, Option<state::Stored>)> {
+    let with_parents = tree.with_parents().into_iter();
+    let also = with_parents.flat_map(|b| [Some(b), up(tree, b)].into_iter().flatten());
+    rows_under(workspaces, also.map(String::from).collect(), |b| {
+        up(tree, b).map(String::from)
+    })
+}
+
+/// `rows` by creator (`gitfold list --by-creator`): the workspaces, and the
+/// branches they were made from (`gitfoldCreatedIn`), each under its creator;
+/// one made from no workspace, or whose creator is gone, at the top.
+fn rows_by_creator(
+    creators: &BTreeMap<String, String>,
+    workspaces: Vec<state::Stored>,
+) -> Vec<(usize, String, Option<state::Stored>)> {
+    let creator = |b: &str| (creators.get(b)).filter(|c| git::branch_exists(c)).cloned();
+    let also = workspaces
+        .iter()
+        .filter_map(|w| creator(&w.branch))
+        .collect();
+    rows_under(workspaces, also, creator)
+}
+
+/// The rows of `workspaces` and branches `also`, each under the branch `up`
+/// gives for it, if shown, else at the top.
+fn rows_under(
+    workspaces: Vec<state::Stored>,
+    also: Vec<String>,
+    up: impl Fn(&str) -> Option<String>,
+) -> Vec<(usize, String, Option<state::Stored>)> {
     let mut shown: BTreeMap<String, Option<state::Stored>> = (workspaces.into_iter())
         .map(|w| (w.branch.clone(), Some(w)))
         .collect();
-    for branch in tree.with_parents() {
-        shown.entry(branch.to_string()).or_default();
-        if let Some(parent) = up(tree, branch) {
-            shown.entry(parent.to_string()).or_default();
-        }
+    for branch in also {
+        shown.entry(branch).or_default();
     }
     // The branches under each shown branch, by name; under `None`, the top.
     let mut under: BTreeMap<Option<String>, Vec<String>> = BTreeMap::new();
     for branch in shown.keys() {
-        let parent = up(tree, branch).filter(|p| shown.contains_key(*p));
-        (under.entry(parent.map(String::from)).or_default()).push(branch.clone());
+        let parent = up(branch).filter(|p| shown.contains_key(p));
+        (under.entry(parent).or_default()).push(branch.clone());
     }
     let level = |depth, branches: Vec<String>| branches.into_iter().rev().map(move |b| (depth, b));
     let mut stack: Vec<(usize, String)> =
@@ -588,6 +626,11 @@ pub struct ListArgs {
     /// file and its base version).
     #[arg(long)]
     pub stat: bool,
+    /// Each workspace under the one whose Claude Code session made it (a
+    /// subagent's under its agent's), whatever it is built on, instead of
+    /// under its parent.
+    #[arg(long)]
+    pub by_creator: bool,
 }
 
 /// The arguments of `gitfold changes`.

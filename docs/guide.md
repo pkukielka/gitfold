@@ -162,7 +162,7 @@ Successfully rebased and updated refs/heads/ui.
 Following resumes by itself. Or don't: once `api` changes again, gitfold
 tries again.
 
-**When `api` is merged.** `api`'s PR is squash-merged on GitHub. gitfold
+**When `api` is merged.** `api`'s PR is squash-merged on GitHub. Following
 never fetches, so fetch to let it see the merge:
 
 ```

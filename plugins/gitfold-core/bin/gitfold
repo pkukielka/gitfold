@@ -109,6 +109,52 @@ used_with_gitfold() {
         [ -n "$common" ] && [ -d "$common/gitfold" ]
 }
 
+# Whether Claude Code's `worktree.baseRef` is "head" for a session in $1: the
+# first of its settings setting it decides, as src/cli/claude/worktree.rs
+# `base_ref` ranks them: managed (managed-settings.d's files after
+# managed-settings.json, the last winning), the project's local settings at
+# the main checkout's root, its shared ones in the session's directory, the
+# user's.
+base_ref_head() {
+    main=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
+    case $main in
+        */.git) main=${main%/.git} ;;
+        *) main=$1 ;;
+    esac
+    # Highest rank first: managed-settings.d's files in reverse name order.
+    managed=$(find /etc/claude-code/managed-settings.d -maxdepth 1 -name '[!.]*.json' 2>/dev/null |
+        sort -r)
+    IFS='
+'
+    # shellcheck disable=SC2086 # $managed: one path a line.
+    set -- $managed /etc/claude-code/managed-settings.json "$main/.claude/settings.local.json" \
+        "$1/.claude/settings.json" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
+    IFS=' '
+    for settings in "$@"; do
+        value=$(sed -n 's/.*"baseRef"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$settings" \
+            2>/dev/null | head -n 1)
+        if [ -n "$value" ]; then
+            [ "$value" = head ]
+            return
+        fi
+    done
+    return 1
+}
+
+# Keeps origin/HEAD current for the repository at $1 as Claude Code does (and
+# src/cli/claude/worktree.rs `refresh`): unless it fetched in the last day,
+# fetches the default branch, for five seconds at most, asking for nothing.
+refresh() {
+    default=$(git -C "$1" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null) || return 0
+    common=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir) || return 0
+    # Not empty: a fetch empties it as it starts (one killed doesn't count).
+    [ -z "$(find "$common/FETCH_HEAD" -mmin -1440 -size +0 2>/dev/null)" ] || return 0
+    command -v timeout >/dev/null && command -v setsid >/dev/null || return 0
+    GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=true SSH_ASKPASS_REQUIRE=never \
+        timeout -s KILL 5 setsid git -C "$1" fetch -q --no-tags --no-auto-maintenance \
+        origin "${default#origin/}" </dev/null >/dev/null 2>&1 || true
+}
+
 # Without gitfold, the hooks do what Claude Code does without them, as
 # src/cli/claude/worktree.rs does where gitfold isn't used (keep the two alike): the
 # inbox, parent and track-reads hooks nothing (no presence to keep, nothing to
@@ -136,7 +182,15 @@ without() {
                 if git -C "$top" rev-parse -q --verify "refs/heads/worktree-$name" >/dev/null; then
                     git -C "$top" worktree add "$path" "worktree-$name" >&2 || exit 1
                 else
-                    git -C "$top" worktree add -b "worktree-$name" "$path" >&2 || exit 1
+                    # Where Claude Code starts it: origin/HEAD, as a commit (a
+                    # branch from it would track it), unless baseRef says HEAD.
+                    base=
+                    if ! base_ref_head "$cwd"; then
+                        refresh "$top"
+                        base=$(git -C "$top" rev-parse -q --verify 'refs/remotes/origin/HEAD^{commit}')
+                    fi
+                    # shellcheck disable=SC2086 # $base: one word or none.
+                    git -C "$top" worktree add -b "worktree-$name" "$path" $base >&2 || exit 1
                 fi
             fi
             echo "$path"
