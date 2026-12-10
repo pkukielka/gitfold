@@ -25,6 +25,16 @@ echo changed >>"$W1/a.txt"; rm "$W1/d/b.txt"; echo new >"$W1/new.txt"
 echo x >>"$W2/a.txt"; G "$W2" commit -qam x
 for _ in $(seq 50); do [ "$(cat "$COMMON/gitfold/two/base")" = "$(R rev-parse two)" ] && break; sleep 0.1; done
 ls "$MNT/@HEAD" >/dev/null                     # a snapshot registration
+# The mounted gitfold counts in the background: not yet at the first ask.
+"$BIN" -C "$REPO" list >/dev/null 2>"$T/first.err"
+check "first list after mounting: counts being worked out, said" grep -q "still counting" "$T/first.err"
+# Every workspace counted (no note on stderr), and counted well (numbers).
+counted() {
+    [ -z "$("$BIN" -C "$REPO" list 2>&1 >/dev/null)" ] &&
+        "$BIN" -C "$REPO" list 2>/dev/null | awk '$1 == "agent/one" { found = 1; ok = ($2 ~ /^[0-9]+$/) } END { exit !(found && ok) }'
+}
+for _ in $(seq 100); do counted && break; sleep 0.1; done
+check "  a moment later, there" counted
 }
 
 the_repository_from_the_current_director() {
@@ -60,6 +70,12 @@ D	0	1	d/b.txt
 A	1	0	new.txt
  3 files changed, 2 insertions(+), 1 deletion(-)" "$("$BIN" -C "$REPO" changes --stat agent/one 2>&1)"
 eq "list: when each last changed (a file written; a commit)" "yes yes" "$(awk '$1 == "agent/one" || $1 == "two" { print ($6 ~ /^[0-9]+s$/ ? "yes" : $6) }' <<<"$L" | xargs)"
+eq "list mounted: the counts, from the mounted gitfold" "2 1 0|0 0 0" \
+    "$(awk '$1 == "agent/one" || $1 == "two" { print $2, $3, $4 }' <<<"$L" | paste -sd'|')"
+J=$("$BIN" -C "$REPO" list --json 2>/dev/null)
+eq "list --json: a line a row, no header" "$(($(wc -l <<<"$L") - 1))" "$(wc -l <<<"$J")"
+check "  the workspace, its path, its counts" grep -qF \
+    "{\"branch\":\"agent/one\",\"workspace\":true,\"path\":\"$MNT/agent/one\",\"parent\":null,\"follows\":null,\"creator\":null,\"base\":\"$(R rev-parse agent/one)\",\"changed\":2,\"deleted\":1,\"ignored\":0," <<<"$J"
 eq "list --stat: the lines in total" "+2 -1" "$("$BIN" -C "$REPO" list --stat 2>&1 | awk '$1 == "agent/one" { print $5, $6 }')"
 eq "changes -z: NUL-terminated" "M	a.txt|D	d/b.txt|A	new.txt|" "$("$BIN" -C "$REPO" changes -z agent/one | tr '\0' '|')"
 eq "a committed workspace has none" "" "$("$BIN" -C "$REPO" changes two 2>&1)"
@@ -75,9 +91,14 @@ eq "remove of a workspace with changes refused while mounted" yes "$(grep -q unc
 check "prune refused while mounted" fails "$BIN" -C "$REPO" prune
 check "the git common directory is what is locked" fails flock -n "$COMMON" true
 unmount_fs
-out=$("$BIN" -C "$REPO" list 2>/dev/null)
-eq "workspace with changes" "2 1" "$(echo "$out" | awk '$1 == "agent/one" { print $2, $3 }')"
-eq "committed workspace is clean" "0 0" "$(echo "$out" | awk '$1 == "two" { print $2, $3 }')"
+out=$("$BIN" -C "$REPO" list 2>"$T/list.err")
+eq "unmounted: no counts (each base's tree would be loaded), the rest shown" "- - - yes" \
+    "$(echo "$out" | awk '$1 == "agent/one" { print $2, $3, $4, ($6 ~ /^[0-9]+s$/ ? "yes" : $6) }')"
+check "  saying how to have them" grep -q -- "--counts" "$T/list.err"
+check "  --json: counts null, no path" sh -c "'$BIN' -C '$REPO' list --json 2>/dev/null | grep -F '\"branch\":\"agent/one\"' | grep -qF '\"path\":null,\"parent\":null,\"follows\":null,\"creator\":null,\"base\":\"$(R rev-parse agent/one)\",\"changed\":null,\"deleted\":null,\"ignored\":null,'"
+out=$("$BIN" -C "$REPO" list --counts 2>/dev/null)
+eq "--counts: worked out here, workspace with changes" "2 1" "$(echo "$out" | awk '$1 == "agent/one" { print $2, $3 }')"
+eq "  committed workspace is clean" "0 0" "$(echo "$out" | awk '$1 == "two" { print $2, $3 }')"
 eq "changes unmounted: the same" "$EXPECT" "$("$BIN" -C "$REPO" changes agent/one 2>&1)"
 }
 
@@ -194,7 +215,7 @@ eq "from @committed, above the views: from the top" "api	committed	d/b.txt" "$(c
 eq "from a snapshot's subdirectory: relative to it" "api	committed	d/b.txt" "$(cd "$MNT/@main/d" && "$BIN" changes -- b.txt 2>&1)"
 out=$(cd "$MNT" && "$BIN" changes -- ../x 2>&1); rc=$?
 eq "from the mount root, a path out of it: refused by git" "1 fatal:" "$rc ${out%% *}"
-eq "list from the mount root: the mounted repository's" "$("$BIN" -C "$REPO" list 2>&1 | cut -f1 -d' ')" "$("$BIN" -C "$MNT" list 2>&1 | cut -f1 -d' ')"
+eq "list from the mount root: the mounted repository's" "$("$BIN" -C "$REPO" list 2>/dev/null | cut -f1 -d' ')" "$("$BIN" -C "$MNT" list 2>/dev/null | cut -f1 -d' ')"
 eq "the root: everything" 11 "$(gfc -- . | wc -l)"
 eq "the root from a subdirectory" 11 "$(cd "$MNT/api/d" && "$BIN" changes -- .. 2>&1 | wc -l)"
 eq "a directory with a trailing slash" "$(gfc -- d)" "$(gfc -- d/)"

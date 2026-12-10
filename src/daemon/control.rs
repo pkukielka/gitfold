@@ -83,6 +83,9 @@ pub enum Request {
     /// read, in the open, tracked workspaces they are in, as Claude Code's
     /// hook reports them.
     RecordReads { paths: Vec<String> },
+    /// Every workspace's change counts, for `gitfold list`, as last worked
+    /// out (`daemon::counts`): answered at once.
+    Counts,
 }
 
 impl Request {
@@ -105,6 +108,7 @@ impl Request {
             Request::TrackReads { branch } => format!("track-reads\n{branch}\n"),
             Request::Fork { from, to } => format!("fork\n{from}\n{to}\n"),
             Request::Version => "version\n".to_string(),
+            Request::Counts => "counts\n".to_string(),
             // NUL-separated: a path may hold a newline.
             Request::RecordReads { paths } => format!("record-reads\n{}", paths.join("\0")),
         }
@@ -138,6 +142,7 @@ impl Request {
                 to: to.to_string(),
             }),
             ["version", ""] => Ok(Request::Version),
+            ["counts", ""] => Ok(Request::Counts),
             _ => bail!(UNKNOWN),
         }
     }
