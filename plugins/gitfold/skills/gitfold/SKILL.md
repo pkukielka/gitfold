@@ -25,9 +25,21 @@ or snapshot, like git, or the mounted one from the mount root or a view;
 
 - **Work normally:** edit, build, test, `git add`, `git commit`, `git push -u
   origin HEAD`. Changes are saved as they happen and survive remounts.
-- **Stay on your branch.** Don't `git switch` or `git checkout <branch>` in a
-  workspace: the directory keeps its name and stored changes. For another
-  branch, use its own workspace.
+- **A workspace is its branch, by name: keep both.** In a workspace, don't
+  `git switch`, `git checkout <branch>` or `git checkout -b`, and don't rename
+  or delete its branch (`git branch -m`, `-M`, `-d`, `-D`). git does it, but
+  gitfold keeps the workspace under the old name: the directory and its
+  stored changes stay put, its base stops following your commits, and
+  `gitfold list` says `branch deleted`. Don't `git worktree move` or `remove`
+  it, or `mv` or `rm -rf` its directory, either. Instead:
+  - another branch: its own workspace (`gitfold branch <name>`, at
+    `<mount>/<name>`);
+  - another name: `gitfold branch <new> -w`, a workspace of a new branch from
+    yours with your uncommitted changes copied, at `<mount>/<new>`; work on
+    there. Once nothing uses the old one (a session started in it keeps it
+    open until the session ends), `gitfold remove <old> --force`, and
+    `git branch -D <old>` to drop the old name too;
+  - to remove a workspace: `gitfold remove` (see "Cleaning up").
 - **Read other revisions without checking them out:** `cd <mount>/@<rev>` or
   `cat <mount>/@origin/main/path/to/file`, instead of `git stash`,
   `git checkout <rev>` or `git worktree add`. Prefer `@<sha>`
@@ -192,11 +204,21 @@ plugin (Linux x86_64 and aarch64, glibc 2.28 or newer), downloaded to
 
 - **Claude Code's worktrees are workspaces** (`claude -w <name>`,
   `EnterWorktree`, subagents with `isolation: worktree`): branch
-  `worktree-<name>`, at `<mountpoint>/worktree-<name>`, from the session's
-  HEAD, opened in about a second. Removing one (`ExitWorktree`, or choosing
-  removal when the session ends) discards its uncommitted changes, as Claude
-  Code does; the branch stays. Subagents' worktrees are kept when they finish:
-  `gitfold remove` them.
+  `worktree-<name>`, at `<mountpoint>/worktree-<name>`, opened in about a
+  second. A new branch starts where Claude Code starts its own: at
+  `origin/HEAD`, the remote's default branch (fetched first if the repository
+  hasn't fetched in the last 24 hours, for five seconds at most), or at the
+  session's HEAD with `"worktree": {"baseRef": "head"}` in Claude Code's
+  settings, or without `origin/HEAD`. Removing one (`ExitWorktree`, or
+  choosing removal when the session ends) discards its uncommitted changes,
+  as Claude Code does; the branch stays. Subagents' worktrees are kept when
+  they finish: `gitfold remove` them.
+- **By default a subagent's worktree starts at `origin/HEAD`, not at your
+  work.** To give it your branch's commits, have it run `gitfold parent <its
+  branch> --set <your branch> --no-follow` first: its branch moves onto
+  yours, recorded as built on it. Commit what it needs first: your
+  uncommitted changes don't come along. `gitfold list --by-creator` shows
+  each subagent's workspace under yours.
 - **The mount comes back when a worktree is made.** A repository used with
   gitfold but not mounted (after a reboot, say) is mounted again, when a
   worktree is created in it, where `gitfold mount` last mounted it
@@ -280,8 +302,8 @@ gitfold parent --update                      # take the parent's new commits now
   its branch is deleted, yours, if it follows, moves there with only its own
   commits; while it still exists, following notes `api looks merged into
   main` (in `gitfold list` too), and `gitfold parent --set main` does that
-  move. gitfold never fetches: `git fetch` to let it see a merge done on the
-  forge.
+  move. Following doesn't fetch: `git fetch` to let it see a merge done on
+  the forge.
 - `gitfold parent --set <P>` moves your commits onto another parent;
   `--none` forgets the parent and keeps the history as it is.
 - `gitfold list` shows the tree, and notes what needs doing (`conflict on
@@ -307,7 +329,8 @@ changing a file: `gitfold changes -- <PATH>...` (one line per branch,
 - **Watching them:** `gitfold list` shows each workspace's changed, deleted and
   ignored file counts, and how long ago it last changed (a file or a commit):
   an agent idle for long stands out, and the tree of branches built on
-  branches. `--stat` adds line totals.
+  branches. `--stat` adds line totals; `--by-creator` nests each subagent's
+  workspace under the one whose session made it instead.
   `gitfold changes <BRANCH>` shows one's changed paths. All read stored
   state, so polling many workspaces is cheap.
 - **Is the work stale, or colliding?** `gitfold overlaps` (inside a workspace, or

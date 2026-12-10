@@ -35,6 +35,10 @@ const PREWARM: &str = "gitfoldPrewarm";
 const TRACK_READS: &str = "gitfoldTrackReads";
 /// `branch.<branch>.gitfoldParent`: the branch it is built on.
 const PARENT: &str = "gitfoldParent";
+/// `branch.<branch>.gitfoldCreatedIn`: the branch of the workspace whose
+/// Claude Code session made it (a subagent's worktree), whatever it is built
+/// on; for `gitfold list --by-creator` only.
+const CREATED_IN: &str = "gitfoldCreatedIn";
 /// `branch.<branch>.gitfoldFollow`: a boolean; unset means on.
 const FOLLOW: &str = "gitfoldFollow";
 /// `branch.<branch>.gitfoldConflict`: the parent's tip its commits
@@ -183,13 +187,23 @@ impl Local {
 
     /// Every branch's parent (`gitfoldParent`), by branch.
     pub fn parents(&self) -> std::collections::BTreeMap<String, String> {
+        self.by_branch(PARENT)
+    }
+
+    /// Every branch's creator (`gitfoldCreatedIn`), by branch.
+    pub fn creators(&self) -> std::collections::BTreeMap<String, String> {
+        self.by_branch(CREATED_IN)
+    }
+
+    /// `branch.<b>.<key>` of every branch `b` that has it, by branch.
+    fn by_branch(&self, key: &str) -> std::collections::BTreeMap<String, String> {
         let branches = (self.0.as_ref())
             .and_then(|config| config.sections_by_name("branch"))
             .into_iter()
             .flatten()
             .filter_map(|section| Some(section.header().subsection_name()?.to_string()));
         branches
-            .filter_map(|branch| Some((branch.clone(), self.branch(&branch, PARENT)?)))
+            .filter_map(|branch| Some((branch.clone(), self.branch(&branch, key)?)))
             .collect()
     }
 
@@ -325,6 +339,16 @@ pub fn forget_workspace(
 pub fn set_parent(git_dir: &Path, branch: &str, parent: &str) -> Result<()> {
     set_branch(git_dir, branch, PARENT, parent)?;
     unset_branch(git_dir, branch, LANDING)
+}
+
+/// Records `creator` (a branch) as the branch of the workspace whose Claude
+/// Code session made `branch` (see `set_branch`), or with `None` that none
+/// did.
+pub fn set_created_in(git_dir: &Path, branch: &str, creator: Option<&str>) -> Result<()> {
+    match creator {
+        Some(creator) => set_branch(git_dir, branch, CREATED_IN, creator),
+        None => unset_branch(git_dir, branch, CREATED_IN),
+    }
 }
 
 /// Forgets the parent of `branch`, whether it follows it (F5), and a

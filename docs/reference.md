@@ -308,7 +308,11 @@ or children, whether each follows its parent (`follow`: on or off), and a note
 when something needs doing:
 following paused (`conflict on PATH`, `following paused: pushed`), the
 parent landed (`api looks merged into main`, as last checked by following,
-or `api landed in main`) or `parent gone`. `gitfold changes
+or `api landed in main`) or `parent gone`. `gitfold list --by-creator`
+nests by who made each workspace instead: a Claude Code worktree made from a
+session in a workspace (a subagent's, with `isolation: worktree`) under that
+workspace, whatever it is built on (its notes say `built on api` when it is
+built on a branch other than its creator). `gitfold changes
 [<BRANCH>]` lists one workspace's uncommitted changes against its base,
 untracked files included and whatever is staged, as `git add -A` and `git diff
 --cached --name-status` would (`A`, `M`, `D` and the path, quoted as git quotes
@@ -417,7 +421,7 @@ the parent's branch exists, that is only said, with the `gitfold parent B
 --set` that moves B there. Once it is deleted (as forges do after a merge),
 a following branch is built where the parent landed and moves there with
 only its own commits, told once. A parent deleted without landing leaves
-the branch's commits as they are, noted. gitfold never fetches: a merge on
+the branch's commits as they are, noted. Following never fetches: a merge on
 the forge is seen once a fetch or pull brings it in, so fetch to let
 gitfold see merges.
 

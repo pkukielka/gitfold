@@ -226,8 +226,8 @@ gitfold branch <BRANCH> [-w] [--from <REV>]... [--prewarm <MODE>] [--track-reads
 gitfold branch <BRANCH> --parent <P> [--no-follow]
 gitfold parent [<BRANCH>] [--set <P> | --none] [--follow | --no-follow] [--update [--yes]]
 
-# See what changed: workspaces and the tree; a workspace's paths; who changes a path
-gitfold list [--stat]
+# See what changed: workspaces and the tree (or who made each); a workspace's paths; who changes a path
+gitfold list [--stat] [--by-creator]
 gitfold changes [<BRANCH>] [-z] [--stat]
 gitfold changes -- <PATH>...
 
