@@ -13,18 +13,48 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 
 /// Replaces `path` with `data` atomically (a temporary file renamed over it),
-/// synced first, so a power loss leaves the old file or the new one, never an
-/// empty one.
+/// durably: the data synced before the rename, so a power loss leaves the old
+/// file or the new one, never an empty one; the directory after it, so once
+/// this returns the new one stays (what is done next may count on it).
 pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension("gitfold-tmp");
-    let mut file = fs::File::create(&tmp)?;
-    io::Write::write_all(&mut file, data)?;
-    file.sync_all()?;
-    fs::rename(&tmp, path)
+    let (_, synced) = replace(path, data)?;
+    synced
 }
 
-/// Moves file `src` to `dst`, its data on disk first: as `write_atomic`, for a
-/// file already written. Across filesystems, copied that way.
+/// `write_atomic`, returning the new file, open for appending, once it is in
+/// place: the file written is the one renamed there, so nothing reopens `path`
+/// (an open that could fail once the old file is gone). With it, whether the
+/// directory was synced after: the file is in place even if that failed.
+pub fn replace(path: &Path, data: &[u8]) -> io::Result<(fs::File, io::Result<()>)> {
+    // A name of this writer's own: two replacing the same file at once (hooks
+    // of parallel agents) each rename a whole file, the last one winning. One
+    // a crashed writer left (its PID reused since) is overwritten.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".gitfold-tmp.{}.{seq}", std::process::id()));
+    let tmp = path.with_file_name(name);
+    let written = (|| -> io::Result<fs::File> {
+        let mut file = fs::File::create(&tmp)?;
+        io::Write::write_all(&mut file, data)?;
+        file.sync_all()?;
+        // Appending from now on, as a log opened to append to.
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_APPEND) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        fs::rename(&tmp, path)?;
+        Ok(file)
+    })();
+    let file = written.inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })?;
+    Ok((file, sync_parent(path)))
+}
+
+/// Moves file `src` to `dst`, durably: as `write_atomic`, for a file already
+/// written. Across filesystems, copied that way.
 pub fn rename_synced(src: &Path, dst: &Path) -> io::Result<()> {
     fs::File::open(src)?.sync_all()?;
     match fs::rename(src, dst) {
@@ -32,8 +62,19 @@ pub fn rename_synced(src: &Path, dst: &Path) -> io::Result<()> {
             write_atomic(dst, &fs::read(src)?)?;
             fs::remove_file(src)
         }
-        moved => moved,
+        Err(e) => Err(e),
+        Ok(()) => sync_parent(dst),
     }
+}
+
+/// Syncs the directory holding `path`: its entries (a rename into it) are on
+/// disk once this returns.
+pub fn sync_parent(path: &Path) -> io::Result<()> {
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    fs::File::open(dir)?.sync_all()
 }
 
 /// Whether `e` means there is nothing at a path: not found, or a component of
@@ -184,6 +225,55 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// The file `replace` returns is the new one: appended to, `path` shows it.
+    #[test]
+    fn replace_returns_the_new_file() {
+        let dir = scratch("replace");
+        let path = dir.join("log");
+        fs::write(&path, "old").unwrap();
+        let (mut file, synced) = replace(&path, b"new").unwrap();
+        synced.unwrap();
+        io::Write::write_all(&mut file, b" more").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new more");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "no temporary file left"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Writers replacing one file at once all succeed; it ends whole, one of
+    /// theirs.
+    #[test]
+    fn concurrent_replaces() {
+        let dir = scratch("concurrent");
+        let path = dir.join("state");
+        let writers: Vec<_> = (0..8)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..20 {
+                        write_atomic(&path, format!("writer {i}\n").repeat(100).as_bytes())
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let data = fs::read_to_string(&path).unwrap();
+        let first = data.lines().next().unwrap();
+        assert!(data.lines().all(|l| l == first) && data.lines().count() == 100);
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "no temporary file left"
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// Times before 1970 are kept, fractions of a second included.
