@@ -1013,10 +1013,25 @@ gets the speed with no correctness risk.
 
 **What and why:**
 
-- *Content cache, 64 MB, clear-all eviction.* Reads arrive per inode, in chunks;
-  the cache only has to span the chunks of files being read now, because the
-  page cache holds content afterwards. An LRU would add bookkeeping for no
-  measured benefit.
+- *Content cache, 64 MB idle, 128 MB being read.* Reads arrive per inode, in
+  chunks; the cache only has to span the chunks of files being read now,
+  because the page cache holds content afterwards. Past 64 MB, files not read
+  for 2 s go, least recently read first, down to 32 MB; files read since go
+  only once together they pass 128 MB, down to 64 MB. The file just loaded
+  doesn't count, and files a reply is being sent from stay. So the cache holds
+  up to about 128 MB during a long scan (memory figures in bench/RESULTS.md
+  before 2026-12 had it emptied at 64 MB), and files being read that add up to
+  more than that (three of 70 MB, or one of 200 MB read while other files
+  load) can still be evicted between their chunks. Clearing everything at
+  64 MB, as earlier versions did, made two large files read at once evict each
+  other on every chunk, each chunk decompressing its whole blob again. Recency
+  is the only signal: with no file handles, whether reads covered a file can't
+  be told reliably (readahead's chunks come out of order, a zip is read from
+  its end, inodes of one file share its entry). Files are kept in read order,
+  so eviction stops at the first file still being read, costing what it frees
+  and the files held by replies it steps past; sorting the cache on each load,
+  under its lock, would stall every reader during a scan. Concurrent first
+  reads of a file share one load.
 - *No gitoxide caches.* gitoxide's delta-base cache (96 MB per thread by default,
   24 FUSE threads) plus a 32 MB per-thread object cache that an earlier gitfold
   version enabled cost ~1.9 GB of heap on Chromium without making reads faster:
@@ -1515,7 +1530,6 @@ write, the settings and the lock are git's, as for `git maintenance`.
 | Content prewarm by default | page cache = tree size | [prewarm](#prewarm-instead-of-tricks) |
 | Answering searches with `git grep` | silently wrong results, not faster | [prewarm](#prewarm-instead-of-tricks) |
 | gitoxide caches | ~1.9 GB, no speedup | [memory](#memory-hygiene) |
-| LRU content cache | no measured benefit | [memory](#memory-hygiene) |
 | Holding `creating` across a fork | every open waited for a copy | [forks](#forks-commands-on-a-workspaces-stored-state) |
 | Read tracking on by default | `R` lines are for several agents on one repository | [overlaps](#overlaps-reads-from-claude-codes-hook-writes-from-stored-state) |
 | Hand-built merges for views | each left the next difference from git's | [views](#views-rebuilt-behind-the-kernels-back-then-told-what-changed) |
