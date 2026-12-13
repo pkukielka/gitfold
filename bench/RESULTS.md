@@ -983,3 +983,46 @@ Notes:
   follows it. Users can hit this too, removing a workspace right after a commit: `gitfold remove`
   names the process, and `--wait` waits for it.
 - **The Linux kernel builds were not re-run** this time.
+
+## 2026-12-13, decompression off the request threads, 6 request threads
+
+Uncached files of 16 KiB or more now decompress on a pool of one thread per CPU, which
+replies; smaller ones still decompress on the request thread. The default request threads
+went from one per CPU (24 here) to 6. `bench/threads.sh ~/work/bench/chromium N` (new: a
+fresh mount per phase, opens off, prewarm none), ms; "3 at once" are three `rg` in
+`@HEAD~1..3` at the same time, fastest to slowest; status is a first `find` and `git status`
+in a fresh workspace. Medians of 3 runs (of 2: means, rounded down), per column; runs of
+one setup varied by up to 220 ms:
+
+| build, threads           | cold rg | 3 cold rg at once | warm rg | 3 warm rg at once | cold status |
+|--------------------------|--------:|------------------:|--------:|------------------:|------------:|
+| `main` (00dbdff), 24     |    3052 |         3238-3578 |     507 |         1223-1308 |        5287 |
+| `main`, 4                |    3881 |         4595-4848 |     522 |         1172-1225 |        5118 |
+| pool, 16 KiB, 4          |    3174 |         3607-3901 |     501 |         1126-1203 |        5133 |
+| pool, 16 KiB, 6 (2 runs) |    3010 |         3153-3465 |     529 |         1119-1183 |        5164 |
+| pool, 16 KiB, 24         |    3247 |         3659-3972 |     518 |         1224-1321 |        5363 |
+
+The threshold, a first `rg` at 4 threads (medians of 2-3 runs; every file and 256 KiB:
+one run): every file on the pool 4130 ms, 4 KiB 3520, 8 KiB 3179, 16 KiB 3174, 64 KiB 3312,
+256 KiB 3411, none 3881. A scan is mostly small files: about 530k reads for 4 GB, 8 KB on
+average, and 11 s of decompression. Each pool job wakes a sleeping thread, which (we
+assume) costs more than decompressing a few KB; so small files stay on the request
+threads, and the pool takes the large ones, which used to hold a request thread for their
+whole decompression. Request threads beyond what the reads need contend on the kernel's
+request queue (one lock per mount), so 24 threads are slower than 6 here, with the pool too.
+
+`bench/threads.sh` again with the final build, single runs: 6 threads 3050 /
+3197-3519 / 518 / 1160-1272 / 4542, 24 threads 3226 / 3642-3989 / 532 / 1270-1346 / 4585,
+4 threads 3153 / 3641-3916 / 512 / 1097-1185 / 4402 (cold status ran faster on every
+thread count in this run).
+
+Reads in views stay on the request threads (a view swap waits for its reads), so a scan
+there decompresses every file on the 6: a first `rg` in `@committed/<branch>` (a view of
+HEAD; listed first, so it is built) took 3766 / 3636 ms with 6 threads and 3789 / 3626 with
+24, against 2907 / 2915 and 3225 / 3198 in `@HEAD` in the same runs. After review fixes (the
+pool chosen only for uncached files, view reads off the pool): 6 threads 2888 /
+2983-3260 / 504 / 1043-1128 / 4221 and 2907 / 2989-3296 / 496 / 1125-1175 / 4300.
+
+The daemon's unmount log line renames `io_ms` and `max_inflight` to `read_ms` and
+`max_reads_pending`: a read now counts until its reply, which for large files waits on the
+pool, so the figures aren't comparable with older logs.

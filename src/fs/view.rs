@@ -10,12 +10,14 @@ use gix::objs::tree::EntryKind;
 use log::error;
 
 use super::Core;
+use super::content::Loaded;
 use super::offsets;
 use super::views::{Item, ViewDir};
 use super::workspace::{GITFILE_LOCAL, Obj, Read, TASKLINK_LOCAL, Workspace};
 use super::workspaces::Slot;
 use crate::git;
 use crate::inode::{self, Ino};
+use crate::store::FileRec;
 
 fn decode(ino: u64) -> Result<Ino, Errno> {
     inode::decode(ino).ok_or(Errno::ENOENT)
@@ -32,10 +34,21 @@ pub(super) enum WsNode {
     Entry(Arc<Workspace>, u64),
 }
 
-/// Content for a read: a whole cached file, or just the requested range.
+/// Content for a read: a whole file, just the requested range, or a blob:
+/// cached whole under an inode (the first), loaded unless cached (its file id).
 pub(super) enum Content {
     Whole(Arc<Vec<u8>>),
     Range(Vec<u8>),
+    Blob(u64, u32),
+}
+
+/// A blob's content.
+pub(super) fn load_blob(oid: gix::ObjectId) -> Loaded {
+    let data = git::read_blob(oid).map_err(|e| {
+        error!("reading blob {oid}: {e:#}");
+        Errno::EIO
+    })?;
+    Ok(Arc::new(data))
 }
 
 impl Core {
@@ -462,23 +475,21 @@ impl Core {
         Ok(())
     }
 
-    fn blob(&self, file_id: u32) -> Result<Arc<Vec<u8>>, Errno> {
-        let f = self.store.file(file_id).ok_or(Errno::ENOENT)?;
-        let data = git::read_blob(f.oid).map_err(|e| {
-            error!("reading blob {}: {e:#}", f.oid);
-            Errno::EIO
-        })?;
-        Ok(Arc::new(data))
+    pub(super) fn file(&self, file_id: u32) -> Result<FileRec, Errno> {
+        self.store.file(file_id).ok_or(Errno::ENOENT)
     }
 
-    /// Content for reading `size` bytes at `offset`. Immutable content is
-    /// cached whole by inode; upper workspace files are read directly.
+    fn blob(&self, file_id: u32) -> Loaded {
+        load_blob(self.file(file_id)?.oid)
+    }
+
+    /// Content for reading `size` bytes at `offset`. Immutable content is a
+    /// `Blob`, for the caller to read through the content cache; upper
+    /// workspace files are read directly.
     pub(super) fn content(&self, ino: INodeNo, offset: u64, size: u32) -> Result<Content, Errno> {
-        let cached = |key: u64, load: &dyn Fn() -> Result<Arc<Vec<u8>>, Errno>| {
-            self.content.get_or_load(key, load).map(Content::Whole)
-        };
+        let cached = |key: u64, file_id: u32| Ok(Content::Blob(key, file_id));
         match decode(ino.0)? {
-            Ino::File(id) => cached(ino.0, &|| self.blob(id)),
+            Ino::File(id) => cached(ino.0, id),
             Ino::GitFile { slot } => Ok(Content::Whole(self.snapshots.get(slot)?.gitfile.clone())),
             Ino::Ws { slot, local } => match self.ws_node(slot, local)? {
                 WsNode::GitFile(ws) => Ok(Content::Whole(ws.gitfile.clone())),
@@ -486,16 +497,14 @@ impl Core {
                     match ws.read(&self.store, local, offset, size)? {
                         Read::Upper(data) => Ok(Content::Range(data)),
                         // Keyed like snapshot files, so the cache is shared with them.
-                        Read::Lower(file_id) => {
-                            cached(inode::file(file_id), &|| self.blob(file_id))
-                        }
+                        Read::Lower(file_id) => cached(inode::file(file_id), file_id),
                     }
                 }
                 _ => Err(Errno::EISDIR),
             },
             Ino::View { slot, local } => match self.views.get(slot)?.get(&self.store, local)? {
                 Item::Summary(data, _) => Ok(Content::Whole(data)),
-                Item::File(id, _) => cached(inode::file(id), &|| self.blob(id)),
+                Item::File(id, _) => cached(inode::file(id), id),
                 Item::Dir(_) => Err(Errno::EISDIR),
             },
             _ => Err(Errno::EISDIR),

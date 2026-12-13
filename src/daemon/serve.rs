@@ -14,6 +14,15 @@ use crate::fs::{self, GitFold, NameChanges};
 use crate::mount_table;
 use crate::prewarm::{self, Prewarm};
 
+/// Request threads by default, whatever the CPU count: they mostly load
+/// small files, and large ones load on a thread per CPU (`fs::INLINE_BYTES`).
+/// More contend on the kernel's request queue, one lock per mount: on 24
+/// CPUs, 6 served a first `rg` over Chromium as fast as 24 (in a view too,
+/// where every file loads on them), three at once 3% faster, three warm ones
+/// about 10% faster, and a single warm one 4% slower (bench/RESULTS.md).
+/// Stated in `gitfold mount --help` (`cli::mount`) and docs/reference.md.
+const REQUEST_THREADS: usize = 6;
+
 /// What `gitfold mount` says about the daemon (see its options there).
 pub struct Options {
     pub repo: PathBuf,
@@ -75,7 +84,7 @@ pub fn run(options: Options) -> Result<()> {
         MountOption::Subtype("gitfold".into()),
     ];
     // 0 as unset: fuser serves with no fewer than one.
-    let request_threads = threads.filter(|&n| n > 0).unwrap_or(cpus);
+    let request_threads = threads.filter(|&n| n > 0).unwrap_or(REQUEST_THREADS);
     config.n_threads = Some(request_threads);
     config.clone_fd = true;
     let names = Arc::new(NameChanges::default());

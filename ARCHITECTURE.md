@@ -1031,9 +1031,27 @@ gets the speed with no correctness risk.
   so eviction stops at the first file still being read, costing what it frees
   and the files held by replies it steps past; sorting the cache on each load,
   under its lock, would stall every reader during a scan. Concurrent first
-  reads of a file share one load.
+  reads of a file share one load; their replies wait for it, not their
+  threads, and run where the load ends (reads in views excepted, below).
+- *Large files decompress off the request threads.* An uncached file of
+  16 KiB or more loads on a pool of one thread per CPU, which then replies;
+  the request thread moves on to the next request. Smaller files, most of a
+  scan (Chromium averages 8 KB), load on the request thread: waking a pool
+  thread for each made a first `rg` 30% slower than this threshold did (and
+  6% slower than no pool at all). The daemon therefore needs few request
+  threads: 6 by default, not one per CPU. More contend on the kernel's
+  request queue, one lock per mount; on 24 CPUs, 6 served a first `rg` over
+  Chromium as fast as 24 did (in a view too, below), three at once 3% faster,
+  three warm ones about 10% faster, and a single warm one 4% slower
+  (bench/RESULTS.md, 2026-12-13). Reads in views still load on the request
+  thread: a read holds its view's gate until it replies, and a swap waits for
+  the gate's readers, so view reads queued on the pool would make a swap wait
+  out the pool's backlog, with the view's other requests held behind it (the
+  lock is fair). A view read that finds its file loading runs the load itself
+  if it is still queued (the queued job then finds it done), or waits on its
+  thread for one already running: the file still loads once.
 - *No gitoxide caches.* gitoxide's delta-base cache (96 MB per thread by default,
-  24 FUSE threads) plus a 32 MB per-thread object cache that an earlier gitfold
+  with 24 FUSE threads at the time) plus a 32 MB per-thread object cache that an earlier gitfold
   version enabled cost ~1.9 GB of heap on Chromium without making reads faster:
   trees are decoded once and content is cached by the kernel. With both off,
   raw decompression even got faster (5.5 to 6.6 GB/s). gitfold opens the
@@ -1146,9 +1164,9 @@ missing, and a plain
   SIGTERM (blocked, pending) and only the SIGKILL 2 s later worked. A handler that writes to a pipe
   replaces it: handlers reset at exec.
 - **Fetches don't take request threads.** A fetch can take minutes, and the
-  daemon has a request thread per CPU: opens of commits being fetched (agents
-  starting on new branches at once) could take all of them, and the whole
-  mount, reads in open snapshots included, stopped answering. A lookup runs
+  daemon has few request threads (6 by default): opens of commits being
+  fetched (agents starting on new branches at once) could take all of them,
+  and the whole mount, reads in open snapshots included, stopped answering. A lookup runs
   with fetching off (`promisor::without_fetching`); a load that would fetch
   fails with `NotFetched` and names its tree, and the lookup is queued with its
   reply (`promisor::after_fetch`), as a busy workspace's requests are parked.
@@ -1554,6 +1572,7 @@ write, the settings and the lock are git's, as for `git maintenance`.
 | `index.skipHash` | not tried; reader compatibility | [index](#a-synthesized-git-index-whose-stat-data-matches-the-filesystem) |
 | Content load in `open()`, per-handle content map | re-decompression; serialized reads | [caching](#kernel-caching-does-the-heavy-lifting) |
 | More threads, readdirplus modes | no effect on cold walks | [caching](#kernel-caching-does-the-heavy-lifting) |
+| Every load on the pool; a request thread per CPU | a pool wake per small file (scan 30% slower than with a 16 KiB threshold); request-queue contention | [caching](#kernel-caching-does-the-heavy-lifting) |
 | Content prewarm by default | page cache = tree size | [prewarm](#prewarm-instead-of-tricks) |
 | Answering searches with `git grep` | silently wrong results, not faster | [prewarm](#prewarm-instead-of-tricks) |
 | gitoxide caches | ~1.9 GB, no speedup | [memory](#memory-hygiene) |

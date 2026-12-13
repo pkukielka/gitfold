@@ -10,9 +10,10 @@
 //!   `git fetch` writes its own pack and updates no refs). Callers load before
 //!   taking a creation lock, so a fetch doesn't hold up other opens.
 //! - **Not on request threads:** a fetch can take minutes, and the daemon has
-//!   a request thread per CPU. Loads in `without_fetching` (lookups: opens of
-//!   snapshots, workspaces and views) fail with `NotFetched` instead, naming
-//!   the tree (`wanted`); the lookup goes, with its reply, to `after_fetch`:
+//!   few request threads (6 by default). Loads in `without_fetching`
+//!   (lookups: opens of snapshots, workspaces and views) fail with
+//!   `NotFetched` instead, naming the tree (`wanted`); the lookup goes, with
+//!   its reply, to `after_fetch`:
 //!   up to `FETCH_THREADS` threads fetch, one tree each, and then run what
 //!   waited on it again, each on a thread of its own (`run`). Lookups of a
 //!   tree already queued wait for its fetch.
