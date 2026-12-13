@@ -10,13 +10,9 @@
 //!   `git fetch` writes its own pack and updates no refs). Callers load before
 //!   taking a creation lock, so a fetch doesn't hold up other opens.
 //! - **Not on request threads:** a fetch can take minutes, and the daemon has
-//!   few request threads (6 by default). Loads in `without_fetching`
-//!   (lookups: opens of snapshots, workspaces and views) fail with
-//!   `NotFetched` instead, naming the tree (`wanted`); the lookup goes, with
-//!   its reply, to `after_fetch`:
-//!   up to `FETCH_THREADS` threads fetch, one tree each, and then run what
-//!   waited on it again, each on a thread of its own (`run`). Lookups of a
-//!   tree already queued wait for its fetch.
+//!   few request threads (6 by default). Only opens load what can be missing
+//!   (of snapshots, workspaces and views), and they run off the request
+//!   threads (`fs::opens`), as do the sync thread, `list` and `remove`.
 //! - **Backoff:** a tree whose fetch failed is refused for `BACKOFF`
 //!   (`REFUSED_BACKOFF` if every remote refused the objects), checked before
 //!   loading (the sync thread retries every second); it lifts early once the
@@ -27,13 +23,11 @@
 //!   it makes no progress for `STALL` (no total limit: a large fetch that makes
 //!   progress is let finish), with its whole process group (ssh, index-pack).
 
-use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -43,8 +37,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use gix::ObjectId;
-use log::{error, info, warn};
-use parking_lot::{Condvar, Mutex};
+use log::{info, warn};
+use parking_lot::Mutex;
 
 use crate::git;
 use crate::store::Store;
@@ -65,63 +59,11 @@ const STALL: Duration = Duration::from_secs(120);
 const ROUNDS: usize = 8;
 /// How much of a failed fetch's stderr is kept for its error.
 const STDERR_TAIL: usize = 4096;
-/// Threads fetching for loads that didn't (`after_fetch`).
-const FETCH_THREADS: usize = 4;
-
-thread_local! {
-    /// Loads on this thread don't fetch (`without_fetching`).
-    static NO_FETCH: Cell<bool> = const { Cell::new(false) };
-    /// The tree the last load that didn't fetch would have fetched for.
-    static WANTED: Cell<Option<ObjectId>> = const { Cell::new(None) };
-}
-
-/// Runs `f` with loads on this thread failing with `NotFetched` where they
-/// would fetch; `wanted` then names the tree. Loads in `f` must fail with it,
-/// not make do without the tree (see `is_not_fetched`): the caller runs `f`
-/// again once the tree is fetched.
-pub fn without_fetching<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            NO_FETCH.set(self.0);
-        }
-    }
-    let _restore = Restore(NO_FETCH.replace(true));
-    WANTED.set(None);
-    f()
-}
-
-/// The tree a load in `without_fetching` would have fetched for, if one would
-/// have (taken: asked once).
-pub fn wanted() -> Option<ObjectId> {
-    WANTED.take()
-}
-
-/// A load that would have fetched, in `without_fetching`.
-#[derive(Debug)]
-pub struct NotFetched(ObjectId);
-
-impl std::fmt::Display for NotFetched {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(
-            f,
-            "objects of tree {} are missing (fetched off this thread)",
-            self.0
-        )
-    }
-}
-
-impl std::error::Error for NotFetched {}
 
 /// Whether `e` is no error of its own to report: a `Backoff` refusal (the
-/// failure was reported) or `NotFetched` (the fetch reports its own).
+/// failure was reported).
 pub fn is_quiet(e: &anyhow::Error) -> bool {
-    e.chain().any(|c| c.is::<Backoff>() || c.is::<NotFetched>())
-}
-
-/// Whether `e` is a load that would have fetched (`without_fetching`).
-pub fn is_not_fetched(e: &anyhow::Error) -> bool {
-    e.chain().any(|c| c.is::<NotFetched>())
+    e.chain().any(|c| c.is::<Backoff>())
 }
 
 /// Loads tree `tree` into `store` (`Store::load_tree_local`), fetching what is
@@ -134,10 +76,6 @@ pub fn load_tree(store: &Store, tree: ObjectId) -> Result<u32> {
         Err(missing) if remotes().is_empty() => return Err(git::Missing(missing).into()),
         Err(missing) => missing,
     };
-    if NO_FETCH.get() {
-        WANTED.set(Some(tree));
-        return Err(NotFetched(tree).into());
-    }
     let lock = tree_lock(tree);
     let _fetching = lock.lock();
     // A fetch of this tree that failed while we waited: no other one.
@@ -164,130 +102,6 @@ pub fn load_tree(store: &Store, tree: ObjectId) -> Result<u32> {
         );
     }
     result
-}
-
-/// Run once the fetch of a tree is done.
-pub type Job = Box<dyn FnOnce() + Send>;
-
-/// Trees waiting for a fetch thread, and what waits on each.
-#[derive(Default)]
-struct Queue {
-    /// Trees to fetch, in the order asked: each with the store it loads into,
-    /// and what the first asked for (for the log).
-    next: VecDeque<(Arc<Store>, ObjectId, String)>,
-    /// What waits on each tree queued or being fetched, by store (its address)
-    /// and tree.
-    waiting: HashMap<(usize, ObjectId), Vec<Job>>,
-}
-
-/// The queue, and its fetch threads' wake-up.
-static QUEUE: LazyLock<(Mutex<Queue>, Condvar)> = LazyLock::new(Default::default);
-
-/// How many fetch threads the first `after_fetch` started.
-static FETCHERS: OnceLock<usize> = OnceLock::new();
-
-/// Runs `job` on a thread of its own once `tree` has been fetched into `store`
-/// (`load_tree`), or fetching it failed: `job` loads again, and finds the
-/// objects, or the failure's backoff. With a fetch of `tree` queued or running,
-/// it waits for that one. `what` the load was for, as its failure is logged.
-///
-/// The daemon doesn't exit with a fetch running: what waits on it are lookups
-/// the kernel sent, and it keeps the mount until they are answered. Even if
-/// their callers are killed: one the daemon has read is waited out
-/// (`request_wait_answer`, fs/fuse/dev.c).
-pub fn after_fetch(store: &Arc<Store>, tree: ObjectId, what: String, job: Job) {
-    let started = *FETCHERS.get_or_init(|| {
-        let start = |_| {
-            thread::Builder::new()
-                .name("fetch".into())
-                .spawn(fetch_queued)
-                .inspect_err(|e| error!("starting a fetch thread: {e}"))
-                .is_ok()
-        };
-        (0..FETCH_THREADS).map(start).filter(|&ok| ok).count()
-    });
-    if started == 0 {
-        // No thread to wait for: fetch and rerun here, as before fetch
-        // threads (a thread for the rerun would fail to start too).
-        let loaded = catch_unwind(AssertUnwindSafe(|| load_tree(store, tree)));
-        report(tree, &what, 1, loaded);
-        return rerun(tree, what, job)();
-    }
-    let (queue, queued) = &*QUEUE;
-    let mut queue = queue.lock();
-    let key = (Arc::as_ptr(store) as usize, tree);
-    if let Some(jobs) = queue.waiting.get_mut(&key) {
-        jobs.push(job);
-        return;
-    }
-    queue.waiting.insert(key, vec![job]);
-    queue.next.push_back((Arc::clone(store), tree, what));
-    queued.notify_one();
-}
-
-/// A fetch thread: fetches queued trees, one at a time, then runs what waited
-/// on each.
-fn fetch_queued() {
-    let (queue, queued) = &*QUEUE;
-    loop {
-        let (store, tree, what) = {
-            let mut queue = queue.lock();
-            loop {
-                match queue.next.pop_front() {
-                    Some(next) => break next,
-                    None => queued.wait(&mut queue),
-                }
-            }
-        };
-        // A panic here must not strand what waits: the jobs still run.
-        let loaded = catch_unwind(AssertUnwindSafe(|| load_tree(&store, tree)));
-        // Those that came during the fetch too: they find the objects now.
-        let key = (Arc::as_ptr(&store) as usize, tree);
-        let jobs = queue.lock().waiting.remove(&key).unwrap_or_default();
-        // Nor here: the thread lives on, for what is queued after.
-        let after = || {
-            report(tree, &what, jobs.len(), loaded);
-            run(tree, &what, jobs);
-        };
-        if catch_unwind(AssertUnwindSafe(after)).is_err() {
-            error!("{what}: answering the requests waiting for tree {tree} panicked");
-        }
-    }
-}
-
-/// Logs how fetching `tree` for `waiting` requests went, if it failed.
-fn report(tree: ObjectId, what: &str, waiting: usize, loaded: thread::Result<Result<u32>>) {
-    match loaded {
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) if is_quiet(&e) => {
-            log::debug!("{what}: loading tree {tree} ({waiting} waiting): {e:#}")
-        }
-        Ok(Err(e)) => error!("{what}: loading tree {tree} ({waiting} waiting): {e:#}"),
-        Err(_) => error!("{what}: loading tree {tree} ({waiting} waiting) panicked"),
-    }
-}
-
-/// Runs what waited on `tree`, each on a thread of its own: a rerun can wait
-/// (for a workspace being opened, say), and mustn't hold up the fetches, nor
-/// the other reruns. Their number is bounded by the requests waiting, each
-/// holding its caller's thread. One that panics loses its own reply only.
-fn run(tree: ObjectId, what: &str, jobs: Vec<Job>) {
-    for job in jobs {
-        let rerun = rerun(tree, what.to_owned(), job);
-        // Failing, it drops the job, and so its reply: that answers EIO.
-        if let Err(e) = thread::Builder::new().name("rerun".into()).spawn(rerun) {
-            error!("starting a thread to answer a request after fetching tree {tree}: {e}");
-        }
-    }
-}
-
-/// `job`, logging a panic in it.
-fn rerun(tree: ObjectId, what: String, job: Job) -> impl FnOnce() + Send {
-    move || {
-        if catch_unwind(AssertUnwindSafe(job)).is_err() {
-            error!("{what}: a request waiting for tree {tree} panicked");
-        }
-    }
 }
 
 /// Fetches `missing` and loads `tree` again, until it loads.

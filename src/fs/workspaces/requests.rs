@@ -6,7 +6,8 @@
 
 use std::time::Duration;
 
-use log::warn;
+use fuser::Errno;
+use log::{info, warn};
 
 use super::Workspaces;
 use super::busy::Mark;
@@ -23,19 +24,29 @@ impl Workspaces {
         match self.requests.try_write_for(CLOSE_WAIT) {
             Some(mut closed) => *closed = true,
             None => warn!(
-                "a copy of a workspace, or an open after a fetch, still running after {} s: \
+                "a copy of a workspace, or an open, still running after {} s: \
                  exiting anyway",
                 CLOSE_WAIT.as_secs()
             ),
         }
     }
 
-    /// Held while a long request works (see `requests`), or a lookup reruns
-    /// after its fetch; refused once closed.
+    /// Held while a long request works (see `requests`), or an open writes
+    /// state (`writing`); refused once closed. Taken once per thread: a read
+    /// waits behind `close_requests` waiting.
     pub fn request(&self) -> anyhow::Result<parking_lot::RwLockReadGuard<'_, bool>> {
         let closed = self.requests.read();
         anyhow::ensure!(!*closed, "the mount is being unmounted");
         Ok(closed)
+    }
+
+    /// `request` for an open of `what` about to write state (past its loads):
+    /// EIO once unmounting.
+    pub fn writing(&self, what: &str) -> Result<parking_lot::RwLockReadGuard<'_, bool>, Errno> {
+        self.request().map_err(|e| {
+            info!("{what}: not opened: {e}");
+            Errno::EIO
+        })
     }
 
     /// `gitfold branch --with-changes` while mounted: creates branch `to` at

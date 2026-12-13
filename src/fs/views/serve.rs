@@ -477,7 +477,6 @@ impl Views {
     /// of local branch `branch`, listed in directory `parent`: built now,
     /// then kept current (`watch`). EIO if it can't be built.
     pub fn open(&self, name: &str, branch: &str, kind: Kind, parent: u64) -> Result<u64, Errno> {
-        let creating = self.creating.lock();
         if let Some(view) = self.find(name) {
             return Ok(inode::view(view.slot, 0));
         }
@@ -493,11 +492,19 @@ impl Views {
             workspaces: self.workspaces.clone(),
             lives: self.lives.clone(),
         };
+        // Built without `creating`: a build can fetch (minutes), and the
+        // watches build side by side anyway. Lookups open a name one at a
+        // time (`fs::opens`); a build of a view opened meanwhile is dropped.
         let mut watch = Watch::default();
         let built = watch.next(&ctx, None, Trees::Tips).and_then(|built| {
             built.ok_or_else(|| anyhow::anyhow!("nothing built")) // the first always is
         });
         let (shown, _, commit) = built.map_err(|e| load_failed(&format!("view {name}"), e))?;
+        let _writing = self.workspaces.writing(&format!("view {name}"))?;
+        let creating = self.creating.lock();
+        if let Some(view) = self.find(name) {
+            return Ok(inode::view(view.slot, 0));
+        }
         if let Err(e) = ctx.private.shown(&ctx.key, commit) {
             error!("view {name}: {e:#}");
         }
