@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Refuses a commit CI would fail on formatting (`cargo fmt --check`, as
+# .github/workflows/check.yml runs). Enable once per clone:
+#   git config core.hooksPath .githooks
+# Skip once with `git commit --no-verify`.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+if command -v cargo >/dev/null; then
+    check=(cargo fmt --check)
+else
+    check=(nix develop -c cargo fmt --check)
+fi
+if ! "${check[@]}" >&2; then
+    echo "pre-commit: not formatted; run \`cargo fmt\` (or \`nix develop -c cargo fmt\`), then add and commit again" >&2
+    exit 1
+fi

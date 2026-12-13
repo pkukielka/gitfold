@@ -260,6 +260,9 @@ prewarm settings. `gitfold <command> --help` lists any command's options.
 
 ## Development
 
+`git config core.hooksPath .githooks` enables a pre-commit hook that refuses
+unformatted code (`cargo fmt --check`, as CI runs it).
+
 Benchmark scripts are in `bench/`: `bench.sh` compares native and mounted runs
 of the commands an agent issues, `probe.sh` isolates content reads, `writes.sh`
 measures write workloads, `tree.sh` times branches built on branches and views,
