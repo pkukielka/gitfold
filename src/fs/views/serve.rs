@@ -10,7 +10,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use fuser::Errno;
 use log::{error, info};
-use parking_lot::{Condvar, Mutex, RwLock, RwLockReadGuard};
+use parking_lot::lock_api::ArcRwLockReadGuard;
+use parking_lot::{Condvar, Mutex, RawRwLock, RwLock, RwLockReadGuard};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -229,7 +230,7 @@ pub struct ViewDir {
     listings: Mutex<HashMap<u64, Arc<Listing>>>,
     /// Taken shared by requests while they are served, exclusively by
     /// `swap` to wait for them.
-    gate: RwLock<()>,
+    gate: Arc<RwLock<()>>,
 }
 
 impl ViewDir {
@@ -265,10 +266,11 @@ impl ViewDir {
     /// Held while a read in it is served: as `serving`, but a read doesn't
     /// wait for a resting view to wake. It holds a page of the file, which
     /// the wake tells the kernel to drop (the lookups and attributes before
-    /// it waited).
-    pub fn reading(&self) -> RwLockReadGuard<'_, ()> {
+    /// it waited). Owned: a read's reply runs where its file's load ends,
+    /// which can be a loading thread that read's own load waited for.
+    pub fn reading(&self) -> ArcRwLockReadGuard<RawRwLock, ()> {
         self.rest.accessed(false);
-        self.gate.read()
+        self.gate.read_arc()
     }
 
     /// The view was accessed (`Rest::reached`).
@@ -511,7 +513,7 @@ impl Views {
             shown: RwLock::new(Arc::new(shown)),
             nodes: Mutex::default(),
             listings: Mutex::default(),
-            gate: RwLock::default(),
+            gate: Arc::default(),
         });
         list.push(view.clone());
         *self.mtime.lock() = SystemTime::now();

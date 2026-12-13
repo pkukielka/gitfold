@@ -1,6 +1,7 @@
 //! Operation counters, logged at unmount; used by the benchmarks to see which
 //! requests actually reach the daemon.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -25,7 +26,8 @@ pub struct Counters {
     /// unlink, rmdir.
     pub remove: AtomicU64,
     pub rename: AtomicU64,
-    /// Time spent in read handlers, and peak concurrency of those.
+    /// Time from read requests to their replies (waits for a load on the
+    /// loading threads included), and peak count of reads not yet replied to.
     io_ns: AtomicU64,
     inflight: AtomicU64,
     max_inflight: AtomicU64,
@@ -39,8 +41,8 @@ impl Counters {
     pub fn log(&self, store: store::Stats) {
         let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
         info!(
-            "ops: lookup={} getattr={} open={} read={} opendir={} readdir={} readlink={} write={} setattr={} create={} remove={} rename={} io_ms={} \
-             max_inflight={} blob_ms={} blob_mb={}; store: {} trees, {} entries, {} files",
+            "ops: lookup={} getattr={} open={} read={} opendir={} readdir={} readlink={} write={} setattr={} create={} remove={} rename={} read_ms={} \
+             max_reads_pending={} blob_ms={} blob_mb={}; store: {} trees, {} entries, {} files",
             get(&self.lookup),
             get(&self.getattr),
             get(&self.open),
@@ -64,18 +66,18 @@ impl Counters {
     }
 }
 
-/// Measures one I/O handler call for `io_ns` and `max_inflight`.
-pub struct IoTimer<'a>(&'a Counters, Instant);
+/// Measures one read for `io_ns` and `max_inflight`, until its reply.
+pub struct IoTimer(Arc<Counters>, Instant);
 
-impl<'a> IoTimer<'a> {
-    pub fn start(c: &'a Counters) -> Self {
+impl IoTimer {
+    pub fn start(c: &Arc<Counters>) -> Self {
         let n = c.inflight.fetch_add(1, Ordering::Relaxed) + 1;
         c.max_inflight.fetch_max(n, Ordering::Relaxed);
-        IoTimer(c, Instant::now())
+        IoTimer(c.clone(), Instant::now())
     }
 }
 
-impl Drop for IoTimer<'_> {
+impl Drop for IoTimer {
     fn drop(&mut self) {
         self.0
             .io_ns

@@ -89,6 +89,13 @@ const IMMUTABLE_TTL: Duration = Duration::from_secs(365 * 24 * 3600);
 /// Not cached: negative entries for names in the root and namespace directories
 /// that can appear later (a branch created after a failed lookup).
 const NO_CACHE: Duration = Duration::ZERO;
+/// Files this large or larger, outside views (`read_now`), load on
+/// `Core::loads`; smaller ones on the request thread, since waking a loading
+/// thread for each costs more than it saves. Measured on a first `rg` over
+/// Chromium (most files smaller, 8 KB on average) with 4 request threads,
+/// 16 KiB was fastest: every file on the loading threads took 30% longer (and
+/// 6% longer than none there), 64 KiB 4% longer, 4 KiB 11%.
+const INLINE_BYTES: u64 = 16 << 10;
 
 pub struct Options {
     /// Let the kernel skip open/release round trips (`FUSE_NO_OPEN_SUPPORT`).
@@ -137,7 +144,10 @@ pub struct Core {
     workspaces: Arc<Workspaces>,
     views: Arc<Views>,
     content: ContentCache,
-    counters: Counters,
+    /// Decompresses files of `INLINE_BYTES` or more for reads, a thread per
+    /// CPU; none if it couldn't start (they load in place).
+    loads: Option<rayon::ThreadPool>,
+    counters: Arc<Counters>,
     names: Arc<NameChanges>,
     /// See `Removal::closed`.
     removals_closed: Arc<parking_lot::Mutex<bool>>,
@@ -191,10 +201,19 @@ impl Core {
             )),
             workspaces,
             content: ContentCache::new(),
+            loads: rayon::ThreadPoolBuilder::new()
+                // Not rayon's default, which follows `RAYON_NUM_THREADS`.
+                .num_threads(std::thread::available_parallelism().map_or(8, |n| n.get()))
+                .thread_name(|i| format!("load-{i}"))
+                // Panics are caught in the jobs (`content`); this is a backstop.
+                .panic_handler(|_| ())
+                .build()
+                .inspect_err(|e| error!("starting the loading threads: {e}; files load in place"))
+                .ok(),
             names,
             removals_closed: Arc::default(),
             unmounting: AtomicBool::new(false),
-            counters: Counters::default(),
+            counters: Arc::default(),
         }
     }
 
@@ -742,18 +761,46 @@ impl Core {
         }
     }
 
+    /// A blob not cached of `INLINE_BYTES` or more, outside views, loads on a
+    /// loading thread and replies from there; a read of one being loaded by
+    /// another replies where that load ends (`ContentCache::read`), holding
+    /// its view until then. The request thread serves other requests
+    /// meanwhile.
     fn read_now(&self, ino: INodeNo, offset: u64, size: u32, reply: ReplyData) {
         bump(&self.counters.read);
         let view = self.view_of(ino.0);
-        let _serving = view.as_deref().map(ViewDir::reading);
-        let _t = IoTimer::start(&self.counters);
+        let serving = view.as_deref().map(ViewDir::reading);
+        let timer = IoTimer::start(&self.counters);
+        let whole = move |data: &[u8], reply: ReplyData| {
+            let start = (offset as usize).min(data.len());
+            let end = start.saturating_add(size as usize).min(data.len());
+            reply.data(&data[start..end]);
+        };
         match self.content(ino, offset, size) {
-            Ok(Content::Whole(data)) => {
-                let start = (offset as usize).min(data.len());
-                let end = start.saturating_add(size as usize).min(data.len());
-                reply.data(&data[start..end]);
-            }
+            Ok(Content::Whole(data)) => whole(&data, reply),
             Ok(Content::Range(data)) => reply.data(&data),
+            Ok(Content::Blob(key, file_id)) => {
+                // A view's reads load here, even a file whose load another
+                // read queued on the pool: a swap waits for the loads of reads
+                // holding the view, and mustn't for the pool's backlog.
+                let in_view = serving.is_some();
+                let replied = move |loaded: &content::Loaded| {
+                    match loaded {
+                        Ok(data) => whole(data, reply),
+                        Err(e) => reply.error(*e),
+                    }
+                    drop((serving, timer));
+                };
+                // Only for a file not cached: cached reads don't take the
+                // store's lock, held by tree loads.
+                let plan = || {
+                    let file = self.file(file_id)?;
+                    let pool = self.loads.as_ref();
+                    let pool = pool.filter(|_| file.size >= INLINE_BYTES && !in_view);
+                    Ok((move || view::load_blob(file.oid), pool))
+                };
+                self.content.read(key, replied, plan, in_view);
+            }
             Err(e) => reply.error(e),
         }
     }
