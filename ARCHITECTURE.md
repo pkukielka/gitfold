@@ -1091,9 +1091,8 @@ Opens load before taking their creation lock (a snapshot its commit tree, a
 workspace its tip and stored base, after the cheap refusals), so a slow fetch
 doesn't hold up other opens; a failed open leaves no state. Fetches take a lock
 per root tree: opens of the same commit wait for one fetch, others fetch in
-parallel. No fetch runs on a request thread: an open that misses objects (a
-lookup) fails with `NotFetched` there and goes, with its reply, to a queue
-served by 4 fetch threads, which fetch and then run the lookup again.
+parallel. No fetch runs on a request thread: a lookup that would open something
+goes to one of 16 open threads (`fs::opens`), which fetch where they load.
 
 **Why** (from a fork running it for weeks on a `blob:none` monorepo of over a
 million files, reported): without it a workspace on a fetched branch failed to
@@ -1163,34 +1162,46 @@ missing, and a plain
   `Command` doesn't reset it), so git and everything under it never received
   SIGTERM (blocked, pending) and only the SIGKILL 2 s later worked. A handler that writes to a pipe
   replaces it: handlers reset at exec.
-- **Fetches don't take request threads.** A fetch can take minutes, and the
-  daemon has few request threads (6 by default): opens of commits being
-  fetched (agents starting on new branches at once) could take all of them,
-  and the whole mount, reads in open snapshots included, stopped answering. A lookup runs
-  with fetching off (`promisor::without_fetching`); a load that would fetch
-  fails with `NotFetched` and names its tree, and the lookup is queued with its
-  reply (`promisor::after_fetch`), as a busy workspace's requests are parked.
-  Up to 4 fetch threads take the queued trees in order, one each; lookups of a
-  tree queued or being fetched wait for that fetch. After it, its lookups run
-  again, each on a thread of its own (one can wait for a workspace being
-  opened, and mustn't hold a fetch thread), and reply: a fetched tree can
-  reveal another one missing (a workspace's tip after its base, a view's next
-  member), so a lookup
-  waits for as many fetches as it needs, and gets `EIO` only if the tree it
-  waited for is still missing after its fetch. A rerun holds the guard
-  unmounting waits for (`Workspaces::request`), so none opens anything after
-  unmount: it gets `EIO`. A failed fetch is logged once, and its lookups run
-  into its backoff. A load that swallows its error must not swallow
-  `NotFetched`: the lookup would queue on a tree it doesn't need. A waiting
-  lookup holds no daemon thread, only its reply and a queue entry: its caller
-  (the process opening) waits in the kernel. Reruns skip workspace admission:
-  only root, namespace and view lookups fetch, none inside a workspace. The
-  sync thread, `list` and `remove` still fetch where they run: none of them is
-  a request thread.
+- **Opens don't take request threads.** An open can take minutes when it
+  fetches, and seconds without (writing an index, running `git merge-tree`,
+  waiting for a fork's readers). The daemon has few request threads (6 by
+  default): opens of commits being fetched (agents starting on new branches at
+  once) could take all of them, and the whole mount, reads in open snapshots
+  included, stopped answering. A lookup resolves a name on the request thread
+  as far as it can without opening anything (`Workspaces::resolve` without
+  `open`), answering there for names open already, namespaces, probes
+  (`.git`, `.ignore`) and names outside `@` of no ref (a resting view is woken and
+  waited for there, counted, as any request in it is). Where it would open (a
+  branch's workspace, an `@` rev's snapshot, a view), `resolve` returns
+  `WOULD_OPEN`, and the lookup goes with its reply to an open thread
+  (`fs::opens`), which resolves it again, opening. One decision point: no
+  pre-check can disagree with `resolve` when refs change. Up to 16 opens run
+  at once; the others queue, holding only their replies, while their callers
+  (the processes opening) wait in the kernel. Lookups of a name being opened
+  wait for that open, then queue again, each on its own: cheap if it
+  succeeded; if it failed, each reruns it at once, meeting its failure (a
+  failed fetch's backoff) or waiting out a fork's readers beside the others,
+  not after them. The open threads are threads of their own, not a rayon
+  pool: an open loads trees with `par_iter` holding `Workspaces::creating`,
+  and a pool thread waiting there could take up another open, which waits
+  for that lock. No load under a creation lock fetches: a workspace that
+  needs its tip (a new one's base, or an index written anew) finds it loaded
+  under the lock, or drops the lock, loads it and looks again (the branch
+  moved since `preload`); a view is built before taking its lock, and a build
+  for a view opened meanwhile is dropped; namespace directories have a lock
+  of their own. Unmounting doesn't wait for a fetch: an open thread opens
+  nothing once unmounting started (`EIO`), and a snapshot or workspace open,
+  or a view's registration, takes the guard unmounting waits for
+  (`Workspaces::writing`) only after its loads. A view's build writes in the
+  views' private repository unguarded, as their watches do. The sync thread,
+  `list` and `remove` fetch where they run: none is a request thread.
 **Rejected:** fetching per object as reads need it (one fetch per file; the
 fork's notes: the store needs every blob's size anyway); a global fetch lock (a
 slow fetch stalled every open, reads included); a total time limit (above);
-fetching on the request thread that opens (above).
+fetching on the request thread that opens (above); lookups run with fetching
+off, failing for want of a fetch and rerun by 4 fetch threads (#89: more
+machinery, and an open's other slow steps stayed on the request threads);
+uncapped open threads (a thread per commit opened at once).
 
 ### Forks: commands on a workspace's stored state
 

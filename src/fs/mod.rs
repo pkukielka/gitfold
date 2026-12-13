@@ -21,6 +21,8 @@
 //! - `workspaces`: branch workspaces and namespace directories by name.
 //! - `workspace`: one workspace: lower/upper merged view and its mutations.
 //! - `content`: content kept between the reads of one file.
+//! - `opens`: lookups that open a snapshot, workspace or view, off the
+//!   request threads.
 //! - `names`: telling the kernel when names in the root or a namespace changed.
 //! - `offsets`: readdir offsets that stay valid while a directory changes.
 //! - `removal`: removing a workspace or snapshot while mounted.
@@ -30,6 +32,7 @@
 mod content;
 mod names;
 mod offsets;
+mod opens;
 mod removal;
 mod snapshots;
 mod stats;
@@ -56,18 +59,19 @@ use fuser::{
 use log::{error, info};
 
 use crate::git::index::StatInfo;
-use crate::git::promisor;
 use crate::inode;
 use crate::prewarm::Prewarm;
 use crate::store::Store;
 use content::ContentCache;
 pub use names::NameChanges;
+use opens::Opens;
 pub use removal::Removal;
 use snapshots::Snapshots;
 use stats::{Counters, IoTimer, bump};
 use view::Content;
 use views::{ViewDir, Views};
 use workspace::{Obj, Workspace};
+use workspaces::WOULD_OPEN;
 pub use workspaces::Workspaces;
 
 /// For tests (`GITFOLD_TEST_HANG`): a name in the mount root whose lookup is
@@ -151,9 +155,11 @@ pub struct Core {
     names: Arc<NameChanges>,
     /// See `Removal::closed`.
     removals_closed: Arc<parking_lot::Mutex<bool>>,
-    /// Set as unmounting starts: lookups rerun after a fetch then open
-    /// nothing (`lookup_fetched`). Not `removals_closed`, held by a removal
-    /// while it runs.
+    /// Lookups that may open something, off the request threads.
+    opens: Opens,
+    /// Set as unmounting starts: lookups on open threads then open nothing
+    /// (`lookup_opening`). Not `removals_closed`, held by a removal while it
+    /// runs.
     unmounting: AtomicBool,
 }
 
@@ -212,6 +218,7 @@ impl Core {
                 .ok(),
             names,
             removals_closed: Arc::default(),
+            opens: Opens::new(),
             unmounting: AtomicBool::new(false),
             counters: Arc::default(),
         }
@@ -358,9 +365,7 @@ impl Filesystem for GitFold {
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let name = name.to_owned();
-        self.admit(parent.0, move |fs| {
-            fs.lookup_fetched(parent, name, reply, None)
-        });
+        self.admit(parent.0, move |fs| fs.lookup_or_open(parent, name, reply));
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
@@ -828,60 +833,39 @@ impl Core {
         reply_empty(result, reply)
     }
 
-    /// `lookup_now`, fetching on a fetch thread, not here: an open that misses
-    /// objects (a partial clone) runs again there once they are fetched
-    /// (`promisor::after_fetch`). A fetched tree can reveal another one missing
-    /// (a workspace's tip after its base, a view's next member): `fetched` the
-    /// tree fetched last, none on the first run.
-    fn lookup_fetched(
-        self: &Arc<Self>,
-        parent: INodeNo,
-        name: OsString,
-        reply: ReplyEntry,
-        fetched: Option<gix::ObjectId>,
-    ) {
-        // A rerun opens nothing once unmounting started: `destroy` sets
-        // `unmounting`, then waits for the guard.
-        let open = match fetched {
-            None => None,
-            Some(_) => match self.workspaces.request() {
-                Ok(open) if !self.unmounting.load(Ordering::SeqCst) => Some(open),
-                _ => return reply.error(Errno::EIO),
-            },
-        };
-        if fetched.is_none() {
-            bump(&self.counters.lookup);
-        }
-        let lookup = || self.lookup_now(parent, &name, reply);
-        let looked_up = promisor::without_fetching(lookup);
-        // Released before queueing again: unmounting waits only for the lookup.
-        drop(open);
-        let Some((tree, reply)) = looked_up else {
+    /// Answers the lookup here, unless it would open something (`WOULD_OPEN`):
+    /// then on an open thread (`fs::opens`), which may fetch.
+    fn lookup_or_open(self: &Arc<Self>, parent: INodeNo, name: OsString, reply: ReplyEntry) {
+        bump(&self.counters.lookup);
+        let Some(reply) = self.lookup_now(parent, &name, reply, false) else {
             return;
         };
-        // Each fetch brings a tree, so the lookup ends, unless one brought
-        // nothing: the same tree still missing.
-        if fetched == Some(tree) {
-            error!(
-                "looking up {}: objects of tree {tree} still missing after fetching it",
-                name.display()
-            );
-            return reply.error(Errno::EIO);
-        }
-        let what = format!("opening {}", name.display());
+        // One open per name: a namespace's inode stands for its path.
+        let key = format!("{}/{}", parent.0, name.to_string_lossy());
         let core = Arc::clone(self);
-        let again = move || core.lookup_fetched(parent, name, reply, Some(tree));
-        promisor::after_fetch(&self.store, tree, what, Box::new(again));
+        let open = move || core.lookup_opening(parent, &name, reply);
+        self.opens.run(key, Box::new(open));
     }
 
-    /// Answers the lookup, unless it would have fetched (in
-    /// `promisor::without_fetching`): then the tree, and the reply back.
+    /// `lookup_now` on an open thread: nothing opens once unmounting started.
+    /// One opening meanwhile writes nothing once its loads are done (and its
+    /// fetches: unmounting doesn't wait for those; see `Workspaces::request`).
+    fn lookup_opening(&self, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        if self.unmounting.load(Ordering::SeqCst) {
+            return reply.error(Errno::EIO);
+        }
+        self.lookup_now(parent, name, reply, true);
+    }
+
+    /// Answers the lookup; without `open`, returns its reply where it would
+    /// open something (`WOULD_OPEN`); with `open`, always None.
     fn lookup_now(
         &self,
         parent: INodeNo,
         name: &OsStr,
         reply: ReplyEntry,
-    ) -> Option<(gix::ObjectId, ReplyEntry)> {
+        open: bool,
+    ) -> Option<ReplyEntry> {
         let view = self.view_of(parent.0);
         let _serving = view.as_deref().map(ViewDir::serving);
         let names_dir = self.is_names_dir(parent.0);
@@ -893,18 +877,17 @@ impl Core {
                 std::thread::park();
             }
         }
-        let result = self.lookup_attr(parent, name.as_bytes());
+        let result = self.lookup_attr(parent, name.as_bytes(), open);
+        // Only `resolve` says so: in the root and namespace directories (an
+        // EAGAIN elsewhere is an error).
+        if names_dir && !open && result == Err(WOULD_OPEN) {
+            return Some(reply);
+        }
         // The lookup opened a snapshot or workspace, or a namespace on the
-        // way to one waiting for a fetch: listings of names changed. Told
+        // way to one: listings of names changed. Told
         // before replying, so the caller's next listing shows the name.
         if names_before.is_some_and(|before| self.name_count() != before) {
             self.names.changed(&self.names_dirs());
-        }
-        // Failed for want of a fetch.
-        if result.is_err()
-            && let Some(tree) = promisor::wanted()
-        {
-            return Some((tree, reply));
         }
         match result {
             // Names go away only through `gitfold remove` or a view's refresh, which

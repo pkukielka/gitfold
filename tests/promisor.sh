@@ -86,9 +86,9 @@ cat "$MNT/@HEAD/c/five" >/dev/null
 eq "an open of another commit doesn't wait" yes "$([ "$(ms_since "$s")" -lt 3000 ] && echo yes)"
 wait $SLOW; no_hook
 
-echo "== fetches run off the request threads"
+echo "== opens run off the request threads"
 REPO=$T/offthread; clone "$REPO"
-# One request thread: a fetch on it would hold up every other request.
+# One request thread: an open (fetching) on it would hold up every other request.
 remount --threads 1
 eq "a snapshot opens" "c five" "$(cat "$MNT/@HEAD/c/five" 2>&1)"
 SHA3=$(R rev-parse HEAD~3)
@@ -101,6 +101,7 @@ sleep 0.5
 q=$(date +%s%N)
 eq "while fetches wait, a read is answered" "c five" "$(cat "$MNT/@HEAD/c/five" 2>&1)"
 check "so is a listing" sh -c "ls '$MNT' | grep -q '^@HEAD$'"
+check "and a name of no branch" sh -c "LC_ALL=C stat '$MNT/no-such-branch' 2>&1 | grep -q 'No such file'"
 eq "at once" yes "$([ "$(ms_since "$q")" -lt 2000 ] && echo yes)"
 wait $P1 $P2 $P3
 eq "the opens waiting on fetches are answered" "f1 three|f2|f3" "$(cat "$T/o1")|$(cat "$T/o2")|$(cat "$T/o3")"

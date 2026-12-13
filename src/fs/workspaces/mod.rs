@@ -81,6 +81,9 @@ pub struct Workspaces {
     by_path: Mutex<HashMap<String, u32>>,
     /// Serializes workspace creation.
     creating: Mutex<()>,
+    /// Serializes namespace creation: not `creating`, which an open holds for
+    /// long. A path is never both (git refuses a branch `a` beside `a/b`).
+    naming: Mutex<()>,
     /// Branches whose workspace is being removed, checked while closed, or
     /// worked on by a request (`mark_busy`): not opened, removed or worked on
     /// again meanwhile.
@@ -115,6 +118,7 @@ impl Workspaces {
             list: RwLock::new(Vec::new()),
             by_path: Mutex::new(HashMap::new()),
             creating: Mutex::new(()),
+            naming: Mutex::new(()),
             busy: Mutex::new(HashMap::new()),
             requests: RwLock::new(false),
             mtime: Mutex::new(SystemTime::now()),
@@ -379,12 +383,16 @@ impl Workspaces {
 
     /// Resolves a name below the mount root (`path` has no leading `/`; names
     /// in namespaces are full paths, like `feature/x` or `@origin/main`).
+    /// Without `open`, `WOULD_OPEN` where it would open something (load
+    /// trees, fetch, run git): what is open (a view resting woken, as any
+    /// request in it), a namespace and a name of no branch are resolved still.
     pub fn resolve(
         &self,
         store: &Arc<Store>,
         snapshots: &Snapshots,
         views: &Views,
         path: &str,
+        open: bool,
     ) -> Result<u64, Errno> {
         if let Some(&slot) = self.by_path.lock().get(path) {
             return Ok(inode::ws(slot, 0));
@@ -404,6 +412,9 @@ impl Workspaces {
                 return Ok(ino);
             }
             return self.branch_or_namespace(path, branch, || {
+                if !open {
+                    return Err(WOULD_OPEN);
+                }
                 // Its root is listed there (a resting view forgets it there).
                 let parent = self.namespace(path.rsplit_once('/').expect("below @").0);
                 views.open(path, branch, kind, parent)
@@ -420,9 +431,17 @@ impl Workspaces {
             if git::any_ref_under(&prefixes) {
                 return Ok(self.namespace(path));
             }
-            return snapshots.resolve(store, path.as_bytes());
+            // Resolving a rev runs git, and may fetch.
+            if !open {
+                return Err(WOULD_OPEN);
+            }
+            let writing = || self.writing(&format!("snapshot {path}"));
+            return snapshots.resolve(store, path.as_bytes(), writing);
         }
         self.branch_or_namespace(path, path, || {
+            if !open {
+                return Err(WOULD_OPEN);
+            }
             // Cheap refusals first: before loading (and fetching) its trees.
             self.refuse_open(path)?;
             self.preload(store, path)?;
@@ -453,7 +472,7 @@ impl Workspaces {
     }
 
     fn namespace(&self, path: &str) -> u64 {
-        let _creating = self.creating.lock();
+        let _naming = self.naming.lock();
         if let Some(&slot) = self.by_path.lock().get(path) {
             return inode::ws(slot, 0);
         }
@@ -482,16 +501,11 @@ impl Workspaces {
             // fetching then if it can't now.
             Some(base) => {
                 load(&base)?;
-                // Fetched first if it can be (on a fetch thread): what else
-                // fails, the sync thread meets again.
+                // Fetched now if it can be; if not, the sync thread tries again.
                 if let Some(tip) = tip
                     && let Err(e) = store.load_tree(tip.tree)
                 {
-                    let fetch = promisor::is_not_fetched(&e);
-                    let errno = load_failed(&format!("loading workspace {branch}'s tip"), e);
-                    if fetch {
-                        return Err(errno);
-                    }
+                    load_failed(&format!("loading workspace {branch}'s tip"), e);
                 }
             }
             None => {
@@ -523,40 +537,53 @@ impl Workspaces {
         // Never waits for readers while holding `creating`: a copy marks its
         // source a reader, and every open, removal and request needs `creating`.
         let started = Instant::now();
-        let _creating = loop {
+        let state = StateDir::of(&self.common_dir, branch);
+        let admin = state.admin.clone();
+        // The tip, a new workspace's base, and the index's if the registration
+        // is (re)created. `preload` loaded it, unless the branch moved since:
+        // then it is loaded (fetched) here, without `creating`, which every
+        // open needs, nor the guard unmounting waits for, and looked at again.
+        // If that fails, a new workspace fails (its base is missing), and an
+        // index is written from the base's tree, as in backoff.
+        let mut loaded = None;
+        let (_writing, _creating, tip) = loop {
+            let writing = self.writing(&format!("workspace {branch}"))?;
             let creating = self.creating.lock();
             if let Some(&slot) = self.by_path.lock().get(branch) {
                 return Ok(inode::ws(slot, 0));
             }
-            if !self.busy.lock().get(branch).is_some_and(|m| m.readers > 0) {
-                break creating;
+            if self.busy.lock().get(branch).is_some_and(|m| m.readers > 0) {
+                drop((creating, writing));
+                self.wait_for_readers(branch, started)?;
+                continue;
             }
-            drop(creating);
-            self.wait_for_readers(branch, started)?;
+            let needs_tip = !state.opened() || !worktree::is_registered(&admin);
+            let tip = needs_tip.then(|| git::branch_tip(branch));
+            if let Some(Ok(tip)) = &tip
+                && loaded != Some(tip.tree)
+                && store.load_tree_local(tip.tree).is_err()
+            {
+                drop((creating, writing));
+                loaded = Some(tip.tree);
+                if let Err(e) = store.load_tree(tip.tree) {
+                    load_failed(&format!("loading workspace {branch}'s tip"), e);
+                }
+                continue;
+            }
+            break (writing, creating, tip);
         };
         self.refuse_open(branch)?;
         let fail = |what: &str, e: anyhow::Error| {
             load_failed(&format!("{what} for workspace {branch}"), e)
         };
-        // The tip, for the index, if the registration is (re)created. A load
-        // under `creating`, but rarely a fetch: `preload` loaded it (or it is
-        // in backoff, refused at once: the base's tree is used then), unless
-        // the branch moved since. On a request thread that fetch is made on a
-        // fetch thread (`promisor::without_fetching`): failed here, before any
-        // state, and opened again once fetched.
-        let state = StateDir::of(&self.common_dir, branch);
-        let admin = state.admin.clone();
-        if !worktree::is_registered(&admin)
-            && let Ok(tip) = git::branch_tip(branch)
-            && let Err(e) = store.load_tree(tip.tree)
-            && promisor::is_not_fetched(&e)
-        {
-            return Err(fail("loading tip", e));
-        }
-        let new_base = if state.opened() {
-            None
-        } else {
-            Some(git::branch_tip(branch).map_err(|e| fail("resolving", e))?)
+        // The tip the loop looked at, not read again: the branch could have
+        // moved to a tree not loaded, fetched then under `creating`.
+        let new_base = match state.opened() {
+            true => None,
+            false => {
+                let tip = tip.unwrap_or_else(|| git::branch_tip(branch));
+                Some(tip.map_err(|e| fail("resolving", e))?)
+            }
         };
         let created = new_base.is_some();
         let path = self.mount_point.join(branch);
@@ -609,6 +636,10 @@ const IN_FLIGHT_WAIT: Duration = Duration::from_secs(5);
 
 /// How often workspaces check whether their branch moved (see `workspace::rebase`).
 const SYNC_INTERVAL: Duration = Duration::from_secs(1);
+
+/// What `Workspaces::resolve` without `open` returns where it would open
+/// something: the lookup goes to an open thread (`fs::opens`).
+pub const WOULD_OPEN: Errno = Errno::EAGAIN;
 
 /// Keeps the workspace's base at its branch tip while the workspace exists.
 fn watch(ws: Weak<Workspace>, store: Arc<Store>, branch: String) {

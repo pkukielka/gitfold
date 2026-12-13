@@ -217,8 +217,14 @@ impl Snapshots {
         Some(inode::dir(*slot, 0))
     }
 
-    /// Resolves `@<rev>` to a snapshot root inode, creating the snapshot on first use.
-    pub fn resolve(&self, store: &Store, name: &[u8]) -> Result<u64, Errno> {
+    /// Resolves `@<rev>` to a snapshot root inode, creating the snapshot on
+    /// first use; `writing` is held while it is (`Workspaces::writing`).
+    pub fn resolve<G>(
+        &self,
+        store: &Store,
+        name: &[u8],
+        writing: impl FnOnce() -> Result<G, Errno>,
+    ) -> Result<u64, Errno> {
         if let Some(ino) = self.existing(name) {
             return Ok(ino);
         }
@@ -247,6 +253,7 @@ impl Snapshots {
             took: started.elapsed(),
         };
 
+        let _writing = writing()?;
         let _creating = self.creating.lock();
         if let Some(ino) = self.existing(name) {
             return Ok(ino);
@@ -337,8 +344,7 @@ struct Loaded {
 }
 
 /// Logs failure `e` of `what` (at debug level if `promisor::is_quiet`: a
-/// fetch's backoff refusal, its failure logged once, or a fetch made off this
-/// thread, which logs its own) and turns it into EIO.
+/// fetch's backoff refusal, its failure logged once) and turns it into EIO.
 pub(super) fn load_failed(what: &str, e: anyhow::Error) -> Errno {
     match promisor::is_quiet(&e) {
         true => log::debug!("{what}: {e:#}"),

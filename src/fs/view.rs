@@ -233,15 +233,22 @@ impl Core {
         Ok(self.attr(ino.0)?.kind != FileType::Directory)
     }
 
-    /// Resolves a name below the mount root (a full path for names in namespaces).
-    fn resolve_name(&self, path: &[u8]) -> Result<u64, Errno> {
+    /// Resolves a name below the mount root (a full path for names in
+    /// namespaces), opening it if `open` (`Workspaces::resolve`).
+    fn resolve_name(&self, path: &[u8], open: bool) -> Result<u64, Errno> {
         let path = std::str::from_utf8(path).map_err(|_| Errno::ENOENT)?;
         self.workspaces
-            .resolve(&self.store, &self.snapshots, &self.views, path)
+            .resolve(&self.store, &self.snapshots, &self.views, path, open)
     }
 
-    /// Attributes of `name` in directory `parent`.
-    pub(super) fn lookup_attr(&self, parent: INodeNo, name: &[u8]) -> Result<FileAttr, Errno> {
+    /// Attributes of `name` in directory `parent`. Without `open`,
+    /// `WOULD_OPEN` where the name would be opened (`Workspaces::resolve`).
+    pub(super) fn lookup_attr(
+        &self,
+        parent: INodeNo,
+        name: &[u8],
+        open: bool,
+    ) -> Result<FileAttr, Errno> {
         if let Ino::Ws { slot, local } = decode(parent.0)?
             && let WsNode::Entry(ws, _) = self.ws_node(slot, local)?
             && !(local == 0 && (name == b".git" || ws.task_name() == Some(name)))
@@ -260,12 +267,12 @@ impl Core {
             }
             return attr;
         }
-        self.attr(self.lookup_ino(parent, name)?)
+        self.attr(self.lookup_ino(parent, name, open)?)
     }
 
-    fn lookup_ino(&self, parent: INodeNo, name: &[u8]) -> Result<u64, Errno> {
+    fn lookup_ino(&self, parent: INodeNo, name: &[u8], open: bool) -> Result<u64, Errno> {
         match decode(parent.0)? {
-            Ino::Root => self.resolve_name(name),
+            Ino::Root => self.resolve_name(name, open),
             Ino::Dir { slot, dir } => {
                 let rec = self.snapshots.dir_rec(slot, dir)?;
                 if dir == 0 && name == b".git" {
@@ -277,7 +284,7 @@ impl Core {
             }
             Ino::Ws { slot, local } => match self.ws_node(slot, local)? {
                 WsNode::Namespace(prefix) => {
-                    self.resolve_name(&[prefix.as_bytes(), b"/", name].concat())
+                    self.resolve_name(&[prefix.as_bytes(), b"/", name].concat(), open)
                 }
                 WsNode::Entry(_, 0) if name == b".git" => Ok(inode::ws(slot, GITFILE_LOCAL)),
                 WsNode::Entry(ws, 0) if ws.task_name() == Some(name) => {
