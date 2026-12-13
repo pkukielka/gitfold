@@ -23,14 +23,16 @@ impl Workspaces {
         match self.requests.try_write_for(CLOSE_WAIT) {
             Some(mut closed) => *closed = true,
             None => warn!(
-                "a copy of a workspace still running after {} s: exiting anyway",
+                "a copy of a workspace, or an open after a fetch, still running after {} s: \
+                 exiting anyway",
                 CLOSE_WAIT.as_secs()
             ),
         }
     }
 
-    /// Held while a long request works (see `requests`); refused once closed.
-    fn request(&self) -> anyhow::Result<parking_lot::RwLockReadGuard<'_, bool>> {
+    /// Held while a long request works (see `requests`), or a lookup reruns
+    /// after its fetch; refused once closed.
+    pub fn request(&self) -> anyhow::Result<parking_lot::RwLockReadGuard<'_, bool>> {
         let closed = self.requests.read();
         anyhow::ensure!(!*closed, "the mount is being unmounted");
         Ok(closed)

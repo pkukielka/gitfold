@@ -56,6 +56,9 @@ unmount_fs() { # retries: a background prewarm walk keeps the mount busy briefly
     wait "$PID" 2>/dev/null
 }
 
+# Milliseconds since $1 (a `date +%s%N`).
+ms_since() { echo $(( ($(date +%s%N) - $1) / 1000000 )); }
+
 # Stops this shell's background jobs (daemons from mount_fs, sections run
 # with PARALLEL=1) and waits for them.
 stop_jobs() {

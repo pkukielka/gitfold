@@ -544,6 +544,10 @@ So do a workspace's base following a branch that moved, and the checks of
   `uploadpack.allowFilter`. Otherwise the fetch fails with `not our ref`.
 - The whole commit is fetched, as a checkout would: gitfold needs every file's
   size to show it.
+- While a fetch runs, the rest of the mount keeps answering: the open waits for
+  one of 4 fetch threads, not on a thread serving requests. Opens of one
+  commit wait for one fetch; opens fetch up to 4 commits at once, and a view's
+  members one after another.
 - The remotes are the ones git would use, in its order: those with
   `promisor = true` or a `partialclonefilter`, in config file order, the one
   `extensions.partialClone` names last. Each is asked for what the ones before

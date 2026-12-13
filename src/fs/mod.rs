@@ -40,10 +40,11 @@ mod workspaces;
 
 pub use views::Kind as ViewKind;
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use fuser::{
@@ -52,9 +53,10 @@ use fuser::{
     ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs,
     ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
-use log::info;
+use log::{error, info};
 
 use crate::git::index::StatInfo;
+use crate::git::promisor;
 use crate::inode;
 use crate::prewarm::Prewarm;
 use crate::store::Store;
@@ -139,6 +141,10 @@ pub struct Core {
     names: Arc<NameChanges>,
     /// See `Removal::closed`.
     removals_closed: Arc<parking_lot::Mutex<bool>>,
+    /// Set as unmounting starts: lookups rerun after a fetch then open
+    /// nothing (`lookup_fetched`). Not `removals_closed`, held by a removal
+    /// while it runs.
+    unmounting: AtomicBool,
 }
 
 impl Core {
@@ -187,6 +193,7 @@ impl Core {
             content: ContentCache::new(),
             names,
             removals_closed: Arc::default(),
+            unmounting: AtomicBool::new(false),
             counters: Counters::default(),
         }
     }
@@ -323,6 +330,7 @@ impl Filesystem for GitFold {
     fn destroy(&mut self) {
         // Waits for a removal, and the long requests (copying a workspace), in
         // progress.
+        self.unmounting.store(true, Ordering::SeqCst);
         *self.removals_closed.lock() = true;
         self.workspaces.close_requests();
         self.workspaces.sync_all(&self.store);
@@ -331,7 +339,9 @@ impl Filesystem for GitFold {
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let name = name.to_owned();
-        self.admit(parent.0, move |fs| fs.lookup_now(parent, &name, reply));
+        self.admit(parent.0, move |fs| {
+            fs.lookup_fetched(parent, name, reply, None)
+        });
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
@@ -771,8 +781,60 @@ impl Core {
         reply_empty(result, reply)
     }
 
-    fn lookup_now(&self, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        bump(&self.counters.lookup);
+    /// `lookup_now`, fetching on a fetch thread, not here: an open that misses
+    /// objects (a partial clone) runs again there once they are fetched
+    /// (`promisor::after_fetch`). A fetched tree can reveal another one missing
+    /// (a workspace's tip after its base, a view's next member): `fetched` the
+    /// tree fetched last, none on the first run.
+    fn lookup_fetched(
+        self: &Arc<Self>,
+        parent: INodeNo,
+        name: OsString,
+        reply: ReplyEntry,
+        fetched: Option<gix::ObjectId>,
+    ) {
+        // A rerun opens nothing once unmounting started: `destroy` sets
+        // `unmounting`, then waits for the guard.
+        let open = match fetched {
+            None => None,
+            Some(_) => match self.workspaces.request() {
+                Ok(open) if !self.unmounting.load(Ordering::SeqCst) => Some(open),
+                _ => return reply.error(Errno::EIO),
+            },
+        };
+        if fetched.is_none() {
+            bump(&self.counters.lookup);
+        }
+        let lookup = || self.lookup_now(parent, &name, reply);
+        let looked_up = promisor::without_fetching(lookup);
+        // Released before queueing again: unmounting waits only for the lookup.
+        drop(open);
+        let Some((tree, reply)) = looked_up else {
+            return;
+        };
+        // Each fetch brings a tree, so the lookup ends, unless one brought
+        // nothing: the same tree still missing.
+        if fetched == Some(tree) {
+            error!(
+                "looking up {}: objects of tree {tree} still missing after fetching it",
+                name.display()
+            );
+            return reply.error(Errno::EIO);
+        }
+        let what = format!("opening {}", name.display());
+        let core = Arc::clone(self);
+        let again = move || core.lookup_fetched(parent, name, reply, Some(tree));
+        promisor::after_fetch(&self.store, tree, what, Box::new(again));
+    }
+
+    /// Answers the lookup, unless it would have fetched (in
+    /// `promisor::without_fetching`): then the tree, and the reply back.
+    fn lookup_now(
+        &self,
+        parent: INodeNo,
+        name: &OsStr,
+        reply: ReplyEntry,
+    ) -> Option<(gix::ObjectId, ReplyEntry)> {
         let view = self.view_of(parent.0);
         let _serving = view.as_deref().map(ViewDir::serving);
         let names_dir = self.is_names_dir(parent.0);
@@ -785,10 +847,17 @@ impl Core {
             }
         }
         let result = self.lookup_attr(parent, name.as_bytes());
-        // The lookup opened a snapshot or workspace: listings of names changed.
-        // Told before replying, so the caller's next listing shows the name.
+        // The lookup opened a snapshot or workspace, or a namespace on the
+        // way to one waiting for a fetch: listings of names changed. Told
+        // before replying, so the caller's next listing shows the name.
         if names_before.is_some_and(|before| self.name_count() != before) {
             self.names.changed(&self.names_dirs());
+        }
+        // Failed for want of a fetch.
+        if result.is_err()
+            && let Some(tree) = promisor::wanted()
+        {
+            return Some((tree, reply));
         }
         match result {
             // Names go away only through `gitfold remove` or a view's refresh, which
@@ -808,6 +877,7 @@ impl Core {
             }
             Err(e) => reply.error(e),
         }
+        None
     }
 
     fn getattr_now(&self, ino: INodeNo, reply: ReplyAttr) {
@@ -864,7 +934,7 @@ impl Core {
 impl GitFold {
     /// Runs `job` now, or parks it while the workspace inode `ino` is in is
     /// busy (see `workspace::waits`).
-    fn admit(&self, ino: u64, job: impl FnOnce(&Core) + Send + 'static) {
+    fn admit(&self, ino: u64, job: impl FnOnce(&Arc<Core>) + Send + 'static) {
         match self.workspace_of(ino) {
             Some(ws) => match ws.admission() {
                 workspace::Admission::Now(_place) => job(&self.core),
