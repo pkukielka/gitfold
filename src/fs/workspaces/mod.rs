@@ -482,8 +482,16 @@ impl Workspaces {
             // fetching then if it can't now.
             Some(base) => {
                 load(&base)?;
-                if let Some(tip) = tip {
-                    let _ = load(&tip);
+                // Fetched first if it can be (on a fetch thread): what else
+                // fails, the sync thread meets again.
+                if let Some(tip) = tip
+                    && let Err(e) = store.load_tree(tip.tree)
+                {
+                    let fetch = promisor::is_not_fetched(&e);
+                    let errno = load_failed(&format!("loading workspace {branch}'s tip"), e);
+                    if fetch {
+                        return Err(errno);
+                    }
                 }
             }
             None => {
@@ -530,8 +538,21 @@ impl Workspaces {
         let fail = |what: &str, e: anyhow::Error| {
             load_failed(&format!("{what} for workspace {branch}"), e)
         };
+        // The tip, for the index, if the registration is (re)created. A load
+        // under `creating`, but rarely a fetch: `preload` loaded it (or it is
+        // in backoff, refused at once: the base's tree is used then), unless
+        // the branch moved since. On a request thread that fetch is made on a
+        // fetch thread (`promisor::without_fetching`): failed here, before any
+        // state, and opened again once fetched.
         let state = StateDir::of(&self.common_dir, branch);
         let admin = state.admin.clone();
+        if !worktree::is_registered(&admin)
+            && let Ok(tip) = git::branch_tip(branch)
+            && let Err(e) = store.load_tree(tip.tree)
+            && promisor::is_not_fetched(&e)
+        {
+            return Err(fail("loading tip", e));
+        }
         let new_base = if state.opened() {
             None
         } else {
@@ -555,10 +576,10 @@ impl Workspaces {
         // and if the registration was deleted after commits made here, the tip's
         // files are the ones upper holds (the old base would show them as changed).
         worktree::register_branch(&admin, branch, &path.join(".git"), |index| {
+            // Read again: the branch may have moved since it was loaded above
+            // (the tree is then base's, as in backoff: no fetch here).
             let tip = git::branch_tip(branch).ok();
-            // A load under `creating`, but rarely a fetch: `preload` loaded the tip
-            // (or it is in backoff, refused at once), unless the branch moved since.
-            let tree = tip.and_then(|c| store.load_tree(c.tree).ok());
+            let tree = tip.and_then(|c| store.load_tree_local(c.tree).ok());
             let dirs = store.dir_table(tree.unwrap_or(base_tree));
             let mut writer = IndexWriter::new(self.stat, 1 << 20);
             // Workspace inodes come from the path, so the index can be written up front.
@@ -604,7 +625,7 @@ fn watch(ws: Weak<Workspace>, store: Arc<Store>, branch: String) {
                 }
                 match ws.sync(&store) {
                     Ok(()) => last_error.clear(),
-                    Err(e) if promisor::is_backoff(&e) => {
+                    Err(e) if promisor::is_quiet(&e) => {
                         log::debug!("workspace {branch}: moving the base to the branch tip: {e:#}");
                     }
                     Err(e) => {

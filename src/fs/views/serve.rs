@@ -20,6 +20,7 @@ use super::shown::{Changed, Obj, Shown};
 use super::watch::{self, Trees, Watch};
 use crate::fs::NameChanges;
 use crate::fs::offsets;
+use crate::fs::snapshots::load_failed;
 use crate::fs::workspace::nodes::Nodes;
 use crate::fs::workspaces::Workspaces;
 use crate::inode;
@@ -494,10 +495,7 @@ impl Views {
         let built = watch.next(&ctx, None, Trees::Tips).and_then(|built| {
             built.ok_or_else(|| anyhow::anyhow!("nothing built")) // the first always is
         });
-        let (shown, _, commit) = built.map_err(|e| {
-            error!("view {name}: {e:#}");
-            Errno::EIO
-        })?;
+        let (shown, _, commit) = built.map_err(|e| load_failed(&format!("view {name}"), e))?;
         if let Err(e) = ctx.private.shown(&ctx.key, commit) {
             error!("view {name}: {e:#}");
         }

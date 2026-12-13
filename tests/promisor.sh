@@ -24,12 +24,13 @@ missing() { GIT_NO_LAZY_FETCH=1 R rev-list --objects --missing=print "$1^{tree}"
 # Fetches the daemon logged.
 fetches() { grep -c "fetched .* missing objects" "$LOG"; }
 # A mount of $REPO with a fresh log, replacing any (env, GITFOLD_*, passes
-# through); waits for the previous daemon to exit, so the new one mounts.
+# through; arguments are mount options); waits for the previous daemon to
+# exit, so the new one mounts.
 remount() {
     cd /
     mountpoint -q "$MNT" && "$BIN" unmount "$MNT" >/dev/null 2>&1
     wait "${PID:-}" 2>/dev/null
-    : >"$LOG"; mount_fs
+    : >"$LOG"; mount_fs "$@"
 }
 hook() { # the server's pack-objects hook: $1 = a script body run before pack-objects
     printf '#!/bin/sh\n%s\nexec "$@"\n' "$1" >"$T/hook"; chmod +x "$T/hook"
@@ -82,8 +83,37 @@ hook 'mkdir "$HOME/slow" 2>/dev/null && sleep 6'
 sleep 0.5
 s=$(date +%s%N)
 cat "$MNT/@HEAD/c/five" >/dev/null
-eq "an open of another commit doesn't wait" yes "$([ $(( ($(date +%s%N) - s) / 1000000 )) -lt 3000 ] && echo yes)"
+eq "an open of another commit doesn't wait" yes "$([ "$(ms_since "$s")" -lt 3000 ] && echo yes)"
 wait $SLOW; no_hook
+
+echo "== fetches run off the request threads"
+REPO=$T/offthread; clone "$REPO"
+# One request thread: a fetch on it would hold up every other request.
+remount --threads 1
+eq "a snapshot opens" "c five" "$(cat "$MNT/@HEAD/c/five" 2>&1)"
+SHA3=$(R rev-parse HEAD~3)
+hook 'sleep 5'
+s=$(date +%s%N)
+cat "$MNT/@HEAD~3/a/f1" >"$T/o1" 2>&1 & P1=$!
+cat "$MNT/@$SHA3/a/f2" >"$T/o2" 2>&1 & P2=$!
+cat "$MNT/@HEAD~4/a/f3" >"$T/o3" 2>&1 & P3=$!
+sleep 0.5
+q=$(date +%s%N)
+eq "while fetches wait, a read is answered" "c five" "$(cat "$MNT/@HEAD/c/five" 2>&1)"
+check "so is a listing" sh -c "ls '$MNT' | grep -q '^@HEAD$'"
+eq "at once" yes "$([ "$(ms_since "$q")" -lt 2000 ] && echo yes)"
+wait $P1 $P2 $P3
+eq "the opens waiting on fetches are answered" "f1 three|f2|f3" "$(cat "$T/o1")|$(cat "$T/o2")|$(cat "$T/o3")"
+eq "two names of one commit: one fetch; another commit: its own" 3 "$(fetches)"
+eq "the two commits fetched at once" yes "$([ "$(ms_since "$s")" -lt 9000 ] && echo yes)"
+hook "sleep 3.13$U"
+cat "$MNT/@HEAD~2/a/f1" >"$T/o1" 2>&1 & P1=$!
+sleep 1
+cd /; fusermount3 -u -z "$MNT"; wait "$PID" 2>/dev/null; wait $P1 2>/dev/null
+# The open waiting on it keeps the mount until answered, so the daemon too.
+eq "an open waiting on a fetch is answered across an unmount" "f1 four" "$(cat "$T/o1")"
+check "the daemon exits only once a fetch running ends: nothing of it left" sh -c "! ps -eo args= | awk '\$1 == \"sleep\" && \$2 == \"3.13$U\"' | grep -q ."
+no_hook
 
 echo "== stalls"
 export GITFOLD_FETCH_STALL_SECS=2
@@ -91,7 +121,7 @@ REPO=$T/stall; clone "$REPO"; remount
 hook "sleep 8.71$U"
 s=$(date +%s%N)
 check "a silent fetch fails the open" fails cat "$MNT/@HEAD/a/f1"
-eq "within the stall limit" yes "$([ $(( ($(date +%s%N) - s) / 1000000 )) -lt 7000 ] && echo yes)"
+eq "within the stall limit" yes "$([ "$(ms_since "$s")" -lt 7000 ] && echo yes)"
 check "logged as made no progress" grep -q "made no progress for 2 s" "$LOG"
 check "nothing of it left running" sh -c "! ps -eo args= | awk '\$1 == \"sleep\" && \$2 == \"8.71$U\"' | grep -q ."
 REPO=$T/tick; clone "$REPO"
@@ -125,7 +155,7 @@ sleep 5
 eq "the sync thread's failing fetch: one error in 5 s" 1 "$(errors "workspace s1")"
 s=$(date +%s%N)
 check "an open fails" fails timeout 60 cat "$MNT/u1/a/f1"
-eq "fast" yes "$([ $(( ($(date +%s%N) - s) / 1000000 )) -lt 10000 ] && echo yes)"
+eq "fast" yes "$([ "$(ms_since "$s")" -lt 10000 ] && echo yes)"
 check "and leaves no workspace state" test ! -e "$REPO/.git/gitfold/u1"
 check "the error names the remote and command" grep -q "fetching .* missing objects from origin: .git fetch origin" "$LOG"
 SHA3=$(R rev-parse HEAD~3)
@@ -150,7 +180,7 @@ R update-ref refs/heads/h1 HEAD   # never fetched: the sync thread fetches, and 
 sleep 1.5
 s=$(date +%s%N)
 cd /; "$BIN" unmount "$MNT" >/dev/null 2>&1; wait "$PID" 2>/dev/null
-eq "the unmount doesn't fetch" yes "$([ $(( ($(date +%s%N) - s) / 1000000 )) -lt 5000 ] && echo yes)"
+eq "the unmount doesn't fetch" yes "$([ "$(ms_since "$s")" -lt 5000 ] && echo yes)"
 check "and says why the base stayed" grep -q "base left behind the branch tip at unmount" "$LOG"
 no_hook
 for _ in $(seq 100); do ps -eo args= | awk -v d="8.37$U" '$1 == "sleep" && $2 == d' | grep -q . || break; sleep 0.1; done

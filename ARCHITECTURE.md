@@ -1073,7 +1073,9 @@ Opens load before taking their creation lock (a snapshot its commit tree, a
 workspace its tip and stored base, after the cheap refusals), so a slow fetch
 doesn't hold up other opens; a failed open leaves no state. Fetches take a lock
 per root tree: opens of the same commit wait for one fetch, others fetch in
-parallel.
+parallel. No fetch runs on a request thread: an open that misses objects (a
+lookup) fails with `NotFetched` there and goes, with its reply, to a queue
+served by 4 fetch threads, which fetch and then run the lookup again.
 
 **Why** (from a fork running it for weeks on a `blob:none` monorepo of over a
 million files, reported): without it a workspace on a fetched branch failed to
@@ -1143,9 +1145,34 @@ missing, and a plain
   `Command` doesn't reset it), so git and everything under it never received
   SIGTERM (blocked, pending) and only the SIGKILL 2 s later worked. A handler that writes to a pipe
   replaces it: handlers reset at exec.
+- **Fetches don't take request threads.** A fetch can take minutes, and the
+  daemon has a request thread per CPU: opens of commits being fetched (agents
+  starting on new branches at once) could take all of them, and the whole
+  mount, reads in open snapshots included, stopped answering. A lookup runs
+  with fetching off (`promisor::without_fetching`); a load that would fetch
+  fails with `NotFetched` and names its tree, and the lookup is queued with its
+  reply (`promisor::after_fetch`), as a busy workspace's requests are parked.
+  Up to 4 fetch threads take the queued trees in order, one each; lookups of a
+  tree queued or being fetched wait for that fetch. After it, its lookups run
+  again, each on a thread of its own (one can wait for a workspace being
+  opened, and mustn't hold a fetch thread), and reply: a fetched tree can
+  reveal another one missing (a workspace's tip after its base, a view's next
+  member), so a lookup
+  waits for as many fetches as it needs, and gets `EIO` only if the tree it
+  waited for is still missing after its fetch. A rerun holds the guard
+  unmounting waits for (`Workspaces::request`), so none opens anything after
+  unmount: it gets `EIO`. A failed fetch is logged once, and its lookups run
+  into its backoff. A load that swallows its error must not swallow
+  `NotFetched`: the lookup would queue on a tree it doesn't need. A waiting
+  lookup holds no daemon thread, only its reply and a queue entry: its caller
+  (the process opening) waits in the kernel. Reruns skip workspace admission:
+  only root, namespace and view lookups fetch, none inside a workspace. The
+  sync thread, `list` and `remove` still fetch where they run: none of them is
+  a request thread.
 **Rejected:** fetching per object as reads need it (one fetch per file; the
 fork's notes: the store needs every blob's size anyway); a global fetch lock (a
-slow fetch stalled every open, reads included); a total time limit (above).
+slow fetch stalled every open, reads included); a total time limit (above);
+fetching on the request thread that opens (above).
 
 ### Forks: commands on a workspace's stored state
 

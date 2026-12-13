@@ -53,12 +53,18 @@ pub fn register_branch(
     gitfile: &Path,
     index: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<()> {
-    if dir.join("HEAD").exists() && dir.join("index").exists() {
+    if is_registered(dir) {
         write_gitdir(dir, gitfile)?;
     } else {
         write_admin(dir, gitfile, index, &format!("ref: refs/heads/{branch}\n"))?;
     }
     Ok(())
+}
+
+/// Whether admin directory `dir` holds a complete registration:
+/// `register_branch` leaves its HEAD and index alone then.
+pub fn is_registered(dir: &Path) -> bool {
+    dir.join("HEAD").exists() && dir.join("index").exists()
 }
 
 /// Writes a worktree admin directory. HEAD goes last: git (and
