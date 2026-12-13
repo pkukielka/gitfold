@@ -92,7 +92,8 @@ impl Load {
             && let Ok(data) = result
         {
             let mut blobs = blobs.lock();
-            if matches!(blobs.by_ino.get(&ino), Some(Slot::Ready(e)) if Arc::ptr_eq(&e.data, data)) {
+            if matches!(blobs.by_ino.get(&ino), Some(Slot::Ready(e)) if Arc::ptr_eq(&e.data, data))
+            {
                 blobs.read(ino, Instant::now());
             }
         }
@@ -367,7 +368,10 @@ mod tests {
     }
 
     fn pool() -> rayon::ThreadPool {
-        rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap()
     }
 
     /// Reads `ino`, loaded by `load` (on `pool`, if any); returns its reply's
@@ -379,12 +383,21 @@ mod tests {
         load: impl FnOnce() -> Loaded + Send + 'static,
     ) -> mpsc::Receiver<Loaded> {
         let (tx, rx) = mpsc::channel();
-        cache.read(ino, move |r| tx.send(r.clone()).unwrap(), || Ok((load, pool)), false);
+        cache.read(
+            ino,
+            move |r| tx.send(r.clone()).unwrap(),
+            || Ok((load, pool)),
+            false,
+        );
         rx
     }
 
     /// As `start`, here; waits for the reply.
-    fn get(cache: &ContentCache, ino: u64, load: impl FnOnce() -> Loaded + Send + 'static) -> Loaded {
+    fn get(
+        cache: &ContentCache,
+        ino: u64,
+        load: impl FnOnce() -> Loaded + Send + 'static,
+    ) -> Loaded {
         start(cache, ino, None, load).recv().unwrap()
     }
 
@@ -610,7 +623,10 @@ mod tests {
     #[test]
     fn a_read_here_runs_a_queued_load_itself() {
         let cache = ContentCache::untrimmed();
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
         // The pool's one thread busy: the load below stays queued.
         let (unblock, blocked) = mpsc::channel::<()>();
         pool.spawn(move || blocked.recv().unwrap());
