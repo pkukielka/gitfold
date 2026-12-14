@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # How well the request threads keep up: a scan, concurrent scans, and a
-# lookup-heavy workspace pass, on a mount with N request threads (opens
-# off, prewarm none), a fresh mount per phase. Prints ms:
+# lookup-heavy workspace pass, on a mount with N request threads (default
+# flags, prewarm none), a fresh mount per phase. Prints ms:
 #   cold-rg      first rg in @HEAD (reads and decompresses every file)
 #   cold-3rg     first rg in @HEAD~1..3, at once
 #   warm-rg      rg in @HEAD again; warm-3rg: three at once in @HEAD~1..3
@@ -9,7 +9,8 @@
 #                then warm-status, git status again
 #   big-reads    an rg in @HEAD~1 while the 3 largest files are read
 # usage: bench/threads.sh <repo> <threads>...
-#   MOUNT_FLAGS (word-split) go to each mount, e.g. MOUNT_FLAGS=--kernel-open.
+#   MOUNT_FLAGS (word-split) go to each mount, e.g. MOUNT_FLAGS=--no-share-inodes
+#   (opens off).
 set -uo pipefail
 # Absolute: the cleanup runs from `/`.
 BIN=$(realpath "$(dirname "$0")/../target/release/gitfold")

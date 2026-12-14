@@ -59,8 +59,9 @@ pub struct MountArgs {
     /// FUSE worker threads (6 if unset or 0).
     #[arg(long)]
     pub threads: Option<usize>,
-    /// Have the kernel send open/release for every file (slower; for
-    /// benchmarks: bench/opens.sh).
+    /// Have the kernel send open/release for every file even with
+    /// --no-share-inodes (slower; for benchmarks: bench/opens.sh). Shared
+    /// inodes have them on anyway.
     #[arg(long, hide = true)]
     pub kernel_open: bool,
     /// Populate kernel caches in the background after a snapshot or workspace is opened.
@@ -77,6 +78,14 @@ pub struct MountArgs {
     /// track-reads`).
     #[arg(long)]
     pub track_reads: bool,
+    /// Give every workspace file its own inode. By default a file unchanged
+    /// from the workspace's base shares one with the same file at the same
+    /// path in other workspaces, and so the kernel's page cache; that needs
+    /// the kernel to send an open and a release per file read, which this
+    /// turns off too (one workspace reads faster, several use a page-cache
+    /// copy each).
+    #[arg(long)]
+    pub no_share_inodes: bool,
 }
 
 impl MountArgs {
@@ -96,6 +105,9 @@ impl MountArgs {
         );
         if self.track_reads {
             flags.push("--track-reads".into());
+        }
+        if self.no_share_inodes {
+            flags.push("--no-share-inodes".into());
         }
         // Recorded one flag per line, as text: a log file path that can't be
         // isn't recorded (mounting again logs where it does by default).
@@ -197,6 +209,7 @@ pub fn mount(args: MountArgs) -> Result<()> {
             prewarm_threads: args.prewarm_threads,
             prewarm_walks: args.prewarm_walks,
             track_reads: args.track_reads,
+            share_inodes: !args.no_share_inodes,
             flags,
         });
     }

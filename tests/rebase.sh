@@ -22,6 +22,15 @@ wait_base() {
     done
     return 1
 }
+# Waits until the base pin is the branch tip: the move sets it last, after
+# dropping unchanged files.
+wait_pin() {
+    for _ in $(seq 100); do
+        [ "$(R rev-parse refs/gitfold/ws)" = "$(R rev-parse ws)" ] && return 0
+        sleep 0.1
+    done
+    return 1
+}
 # The workspace as seen through the mount: names, types, modes, sizes, content.
 view() {
     (cd "$W" && find . -path ./.git -prune -o -printf '%p %y %m %s\n' | sort &&
@@ -65,7 +74,7 @@ check "clean by stat alone" clean
 eq "dropped file keeps its stat" "$before" "$(stat -c '%i %Y %Z %s %a' "$W/a.txt")"
 check "deletion still shown" test ! -e "$W/del.txt"
 eq "mode change kept" 644 "$(stat -c %a "$W/exec.sh")"
-eq "base pinned" "$(R rev-parse ws)" "$(R rev-parse refs/gitfold/ws)"
+check "base pinned" wait_pin
 
 echo "== chained commands while rebasing"
 bad=0
@@ -138,7 +147,7 @@ old=$(R rev-parse ws)
 check "amend" G commit -q --amend -m am2
 check "base follows the amend" wait_base
 check "clean after amend" clean
-eq "pin moved off the replaced commit" "$(R rev-parse ws)" "$(R rev-parse refs/gitfold/ws)"
+check "pin moved off the replaced commit" wait_pin
 check "base is not the replaced commit" test "$(cat "$STATE/base")" != "$old"
 
 echo "== reset --soft (view kept: copies up and whiteouts)"

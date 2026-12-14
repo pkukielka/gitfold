@@ -26,6 +26,9 @@ pub struct Counters {
     /// unlink, rmdir.
     pub remove: AtomicU64,
     pub rename: AtomicU64,
+    /// Modifying requests answered ESTALE on shared inodes, and names in
+    /// unlinks and renames (`fs::shared`).
+    pub stale: AtomicU64,
     /// Time from read requests to their replies (waits for a load on the
     /// loading threads included), and peak count of reads not yet replied to.
     io_ns: AtomicU64,
@@ -44,7 +47,7 @@ impl Counters {
     pub fn log(&self, store: store::Stats) {
         let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
         info!(
-            "ops: lookup={} getattr={} open={} read={} opendir={} readdir={} readlink={} write={} setattr={} create={} remove={} rename={} read_ms={} \
+            "ops: lookup={} getattr={} open={} read={} opendir={} readdir={} readlink={} write={} setattr={} create={} remove={} rename={} stale={} read_ms={} \
              max_reads_pending={} blob_ms={} blob_mb={}; store: {} trees, {} entries, {} files",
             get(&self.lookup),
             get(&self.getattr),
@@ -58,6 +61,7 @@ impl Counters {
             get(&self.create),
             get(&self.remove),
             get(&self.rename),
+            get(&self.stale),
             get(&self.io_ns) / 1_000_000,
             get(&self.max_inflight),
             git::BLOB_NS.load(Ordering::Relaxed) / 1_000_000,

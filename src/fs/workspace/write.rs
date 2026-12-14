@@ -665,11 +665,16 @@ impl Workspace {
     }
 
     pub fn statfs(&self) -> Result<libc::statvfs, Errno> {
-        let path = cstring(&self.upper)?;
-        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-        if unsafe { libc::statvfs(path.as_ptr(), &mut st) } != 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        Ok(st)
+        statvfs(&self.upper)
     }
+}
+
+/// `statvfs` of the file system `path` is on.
+pub fn statvfs(path: &Path) -> Result<libc::statvfs, Errno> {
+    let path = cstring(path)?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(path.as_ptr(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(st)
 }

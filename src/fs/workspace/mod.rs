@@ -31,6 +31,8 @@ mod times;
 mod waits;
 mod write;
 
+pub use write::statvfs;
+
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, Metadata};
 use std::io::{self, ErrorKind};
@@ -47,6 +49,7 @@ use parking_lot::{Mutex, RwLock};
 
 use crate::fs::offsets;
 use crate::fs::park::Parked;
+use crate::fs::shared::{Share, ShareFn};
 use crate::fs::views::Step;
 use crate::fsutil::not_found;
 use crate::git;
@@ -67,6 +70,24 @@ pub const TASKLINK_LOCAL: u64 = inode::WS_LOCAL_MASK - 1;
 /// Whether `local` is a virtual entry of the workspace root, without a node.
 pub fn is_virtual_local(local: u64) -> bool {
     local == GITFILE_LOCAL || local == TASKLINK_LOCAL
+}
+
+/// The inode a lookup gives an entry: its node's local id, or a shared one.
+pub enum Found {
+    Node(u64),
+    /// A node for a file demoted by this lookup (`fs::shared`).
+    Demoted(u64),
+    Shared(u64),
+}
+
+/// What the kernel holds for a name (`Workspace::held`).
+pub enum Held {
+    /// Its node, a virtual inode, or nothing.
+    Node,
+    /// Shared inode.
+    Shared(u64),
+    /// A shared inode the file no longer has (no longer unchanged).
+    WasShared,
 }
 
 /// What a path is in the merged view.
@@ -135,6 +156,9 @@ pub struct Workspace {
     /// Paths of upper files written since the last check for ones identical to
     /// the base again (see `rebase`).
     touched: Mutex<HashSet<Vec<u8>>>,
+    /// Paths given their private inode after a modifying request on their
+    /// shared one, for the rest of the mount (`fs::shared`).
+    demoted: Mutex<HashSet<Vec<u8>>>,
     /// Upper files a rebase left to drop once checked identical to the new
     /// base, in order (persisted in `drops`; see `rebase`).
     drops: Mutex<rebase::Drops>,
@@ -202,6 +226,18 @@ impl Page<'_> {
             .nodes
             .lock()
             .peek(self.parent, name, &self.listing.dir)
+    }
+
+    /// Whether entry `name`, with object `obj`, may have a shared inode (see
+    /// `Workspace::shareable`): its file id if so.
+    pub fn shareable(&self, name: &[u8], obj: &Obj) -> Option<u32> {
+        let path = || join(&self.listing.dir, name);
+        self.ws.shareable(self.parent, name, path, obj)
+    }
+
+    /// The listed directory's path.
+    pub fn dir(&self) -> &[u8] {
+        &self.listing.dir
     }
 
     pub fn obj(&self, name: &[u8], entry: &ListEntry) -> Result<Obj, Errno> {
@@ -294,6 +330,7 @@ impl Workspace {
             listings: Mutex::new(HashMap::new()),
             removing: AtomicBool::new(false),
             touched: Mutex::new(HashSet::new()),
+            demoted: Mutex::new(HashSet::new()),
             drops: Mutex::new(drops),
             reads: Mutex::new(None),
             last_recorded_base: Mutex::new(None),
@@ -410,12 +447,93 @@ impl Workspace {
     }
 
     /// Looks up `name` in directory `parent` (the adapter answers the root's
-    /// `.git`) and counts the kernel's reference; returns its local id and object.
-    pub fn lookup(&self, store: &Store, parent: u64, name: &[u8]) -> Result<(u64, Obj), Errno> {
+    /// `.git`); returns its object and either its shared inode (`share(file
+    /// id, directory path)` says which, for a file that may have one:
+    /// `fs::shared`) or its local id, with the kernel's reference counted.
+    pub fn lookup(
+        &self,
+        store: &Store,
+        parent: u64,
+        name: &[u8],
+        share: Option<ShareFn>,
+    ) -> Result<(Found, Obj), Errno> {
         let layers = self.read_or_park()?;
         let dir = self.path(parent)?;
-        let obj = self.resolve_in(store, &layers, &join(&dir, name))?;
-        Ok((self.nodes.lock().claim(parent, name, &dir), obj))
+        let path = join(&dir, name);
+        let obj = self.resolve_in(store, &layers, &path)?;
+        let mut demoted = false;
+        if let Some(share) = share
+            && let Some(file_id) = self.shareable(parent, name, || path.clone(), &obj)
+        {
+            match share(file_id, &dir) {
+                Share::Shared(ino) => return Ok((Found::Shared(ino), obj)),
+                Share::Demote => demoted = self.demoted.lock().insert(path),
+                Share::Private => {}
+            }
+        }
+        let local = self.nodes.lock().claim(parent, name, &dir);
+        let found = if demoted {
+            Found::Demoted(local)
+        } else {
+            Found::Node(local)
+        };
+        Ok((found, obj))
+    }
+
+    /// What the kernel holds for `name` in directory `parent`, for a request
+    /// that would unlink or replace it (`fs::shared`). Every entry the kernel
+    /// looked up has a node but shared files, so a file without one is held
+    /// shared, even if it is no longer shareable (copied up by a directory
+    /// rename or a base move since): `ino(file id, directory path)` says
+    /// which shared inode it is while it still is.
+    pub fn held(
+        &self,
+        store: &Store,
+        parent: u64,
+        name: &[u8],
+        ino: impl FnOnce(u32, &[u8]) -> Option<u64>,
+    ) -> Result<Held, Errno> {
+        // Virtual names have no node, nor a shared inode.
+        if self.is_virtual(parent, name) || self.nodes.lock().existing(parent, name).is_some() {
+            return Ok(Held::Node);
+        }
+        let layers = self.read_or_park()?;
+        let dir = self.path(parent)?;
+        let path = join(&dir, name);
+        let file = match self.resolve_in(store, &layers, &path) {
+            Ok(obj @ Obj::LowerFile { .. }) => obj,
+            Ok(Obj::Upper(meta)) if meta.is_file() => Obj::Upper(meta),
+            _ => return Ok(Held::Node), // or nothing: the request itself answers
+        };
+        Ok(self
+            .shareable(parent, name, || path, &file)
+            .and_then(|file_id| ino(file_id, &dir))
+            .map_or(Held::WasShared, Held::Shared))
+    }
+
+    /// The file id of `name` in `parent` (path `path()`), object `obj`, if it
+    /// may have a shared inode: a file unchanged from the base (lower, not
+    /// stamped by a rebase), not demoted, and without a node (the kernel
+    /// holding its private inode).
+    fn shareable(
+        &self,
+        parent: u64,
+        name: &[u8],
+        path: impl FnOnce() -> Vec<u8>,
+        obj: &Obj,
+    ) -> Option<u32> {
+        let Obj::LowerFile {
+            file_id,
+            stamp: None,
+        } = obj
+        else {
+            return None;
+        };
+        if self.nodes.lock().existing(parent, name).is_some() {
+            return None;
+        }
+        let demoted = self.demoted.lock();
+        (demoted.is_empty() || !demoted.contains(&path())).then_some(*file_id)
     }
 
     /// Serves one page of directory `local`'s listing: `f` runs with `layers`

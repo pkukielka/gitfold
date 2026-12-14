@@ -260,7 +260,14 @@ in_flight() {
     done
     return 1
 }
-abort_connection() { { echo 1 >"/sys/fs/fuse/connections/$conn/abort"; } 2>/dev/null; }
+# Only while a thread of the daemon is left (its main thread may have exited):
+# in these tests a request stuck in the mount is why, and keeps the mount, so
+# the number is still this connection's. Once the daemon is gone, the kernel
+# may give the number to another suite's new mount, which this would abort.
+abort_connection() {
+    grep -L '^State:.*Z' /proc/"$PID"/task/*/status 2>/dev/null | grep -q . || return 0
+    { echo 1 >"/sys/fs/fuse/connections/$conn/abort"; } 2>/dev/null
+}
 # Without fusectl a stuck daemon can be neither freed nor killed: such a
 # test would hang the run, so it is skipped.
 fusectl() { mountpoint -q /sys/fs/fuse/connections || { echo "skip: fusectl isn't mounted"; false; }; }

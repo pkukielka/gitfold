@@ -191,6 +191,9 @@ unmount_fs
 MOUNT_FLAGS= mount_fs
 check "an explicit gitfold mount: its own flags, recorded" recorded "--prewarm=meta --prewarm-walks=2"
 unmount_fs
+MOUNT_FLAGS= mount_fs --no-share-inodes
+check "--no-share-inodes recorded" recorded "--prewarm=meta --prewarm-walks=2 --no-share-inodes"
+unmount_fs
 }
 # Whether output $1 says $2 and nothing about a locked file.
 eq_ok() { [[ $1 == *"$2"* && $1 != *"lock"* ]] || { echo "  got: $1"; false; }; }
