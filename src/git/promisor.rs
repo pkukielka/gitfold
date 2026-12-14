@@ -406,9 +406,9 @@ fn fetch(remote: &str, ids: &[ObjectId]) -> Result<()> {
     );
     let threads = (|| -> std::io::Result<()> {
         // A git that never reads must not block us.
-        crate::spawn::thread("fetch stdin", move || stdin.write_all(wanted.as_bytes()))?;
+        thread::Builder::new().spawn(move || stdin.write_all(wanted.as_bytes()))?;
         let tail = tail.clone();
-        crate::spawn::thread("fetch stderr", move || {
+        thread::Builder::new().spawn(move || {
             let mut buf = [0u8; 4096];
             while let Ok(n @ 1..) = stderr.read(&mut buf) {
                 let mut tail = tail.lock();

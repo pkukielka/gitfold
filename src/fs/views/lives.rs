@@ -163,7 +163,8 @@ impl Lives {
         thread::scope(|scope| {
             for _ in 1..asked.len().min(AT_ONCE) {
                 // Without a thread (process limits), fewer at once.
-                if crate::spawn::scoped(scope, "live trees", work).is_err() {
+                let spawned = thread::Builder::new().name("live trees".into());
+                if spawned.spawn_scoped(scope, work).is_err() {
                     break;
                 }
             }

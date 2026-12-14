@@ -213,7 +213,7 @@ impl Core {
             )),
             workspaces,
             content: ContentCache::new(),
-            loads: crate::spawn::pool()
+            loads: rayon::ThreadPoolBuilder::new()
                 // Not rayon's default, which follows `RAYON_NUM_THREADS`.
                 .num_threads(std::thread::available_parallelism().map_or(8, |n| n.get()))
                 .thread_name(|i| format!("load-{i}"))
@@ -379,10 +379,6 @@ impl Filesystem for GitFold {
             }
         }
         let _ = config.set_max_readahead(1 << 20);
-        // As large as the readahead, which already lets the kernel send writes
-        // this big. Over io_uring every ring entry reserves this much: fuser's
-        // default, 16 MiB, would reserve 16 times as much.
-        let _ = config.set_max_write(1 << 20);
         Ok(())
     }
 

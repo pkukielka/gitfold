@@ -66,7 +66,9 @@ impl Opens {
         let started = (0..threads)
             .filter(|i| {
                 let queue = queue.clone();
-                crate::spawn::thread(format!("{name}-{i}"), move || queue.serve())
+                std::thread::Builder::new()
+                    .name(format!("{name}-{i}"))
+                    .spawn(move || queue.serve())
                     .inspect_err(|e| error!("starting a {name} thread: {e}"))
                     .is_ok()
             })

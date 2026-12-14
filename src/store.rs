@@ -562,7 +562,7 @@ mod tests {
         let done = &std::sync::atomic::AtomicBool::new(false);
         let ids = std::thread::scope(|s| {
             for _ in 0..2 {
-                crate::spawn::scoped(s, "reader", move || {
+                s.spawn(move || {
                     while !done.load(AtomicOrdering::Relaxed) {
                         let n = store.trees.tables.len();
                         for id in 0..n as u32 {
@@ -574,14 +574,10 @@ mod tests {
                             }
                         }
                     }
-                })
-                .unwrap();
+                });
             }
             let loads: Vec<_> = (roots.iter().chain(&roots))
-                .map(|&root| {
-                    crate::spawn::scoped(s, "load", move || store.load_tree_local(root).unwrap())
-                        .unwrap()
-                })
+                .map(|&root| s.spawn(move || store.load_tree_local(root).unwrap()))
                 .collect();
             // The readers stop before any failure is raised: else the scope
             // would wait on them forever.

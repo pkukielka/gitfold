@@ -4,7 +4,7 @@
 //! parallel.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -34,7 +34,7 @@ fn repo() -> &'static Path {
 
 /// Runs git in `dir` (with index `index`, input `stdin`); its output.
 fn git(dir: &Path, args: &[&str], index: Option<&Path>, stdin: Option<&[u8]>) -> String {
-    let mut cmd = crate::spawn::command("git");
+    let mut cmd = Command::new("git");
     cmd.arg("-C").arg(dir).args(args);
     for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
         cmd.env_remove(var);
