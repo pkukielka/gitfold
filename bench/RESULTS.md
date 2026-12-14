@@ -1185,3 +1185,30 @@ One workspace of `HEAD~1`, two runs each (ms; daemon CPU, user and system, in pa
   doesn't open unchanged files, so it is unaffected.
 - Rebased onto `main` (io_uring removed), one run: one workspace's warm `rg` 1.00-1.05 s,
   ten at once 7.3-7.9 s warm.
+
+## 2026-12-14, many workspaces against native worktrees, as merged
+
+The comparison above repeated on `main` after #100 (980d67d), all in one session, twice in
+the order native, shared, `--no-share-inodes`, native, shared. Chromium, 10 workspaces or
+`git worktree`s of `HEAD~1..10` (4.1 GiB of files each), one scan in each at once; 62 GiB
+of RAM, 24 CPUs; `--prewarm none`. Cold: native file data evicted with `vmtouch -e`,
+gitfold freshly mounted. Seconds, fastest-slowest scan of both runs (one run with
+`--no-share-inodes`).
+
+| | cold `rg` | warm `rg` | warm `find` | cold `find`: inodes, slab |
+|---|---|---|---|---|
+| native worktrees | 13.4-15.0 | 12.4-13.7 | 0.63-0.64 | |
+| workspaces, shared (default) | 12.1-12.3 | 7.9-8.2 | 1.05-1.07 | +1.0M, +1.8 GB |
+| workspaces, `--no-share-inodes` | 31.5-31.6 | 32.1-32.3 | 1.03-1.06 | +5.6M, +5.9 GB |
+
+- Ten native worktrees hold 41 GiB of files; on this machine they evict each other, and a
+  warm scan is little faster than a cold one. Shared workspaces need one copy of each
+  unchanged file (+6.7-7.4 GB in the previous entry's clean runs) and scan 1.5-1.7 times
+  faster warm. With enough free memory to keep all ten cached, native would win (one warm
+  `rg`: 0.37 s native, 1.0 s in a workspace).
+- Kernel inodes: one per unchanged file for all shared workspaces. Native worktrees: one per
+  file per checkout (10 x ~558k files and directories, ~5.6M; inferred, as measured for
+  unshared workspaces). Without root, native dentries and inodes can't be
+  dropped, so native slab isn't comparable and both its `find` runs are warm.
+- Each run started with the page cache full of the previous one's files (about 1.5 GB
+  free), so page-cache growth is left out here; the times agreed across the two runs.

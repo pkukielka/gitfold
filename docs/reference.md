@@ -102,7 +102,7 @@ Options:
 | `--prewarm-threads N` | 4 (or half the CPUs, if fewer) | Threads used by each prewarm walk. More only queue in the daemon. |
 | `--prewarm-walks N` | 2 | Walks running at once; walks of what is opened meanwhile wait their turn. |
 | `--track-reads` | off | Record the files Claude Code reads in workspaces, as the gitfold plugin's hook reports them (not gitfold-core's), for `gitfold overlaps`. A workspace's own setting wins (`gitfold track-reads`). |
-| `--no-share-inodes` | off (shared) | Give every workspace file an inode of its own. By default a file unchanged from its workspace's base shares its inode, and its page cache, with the same file at the same path in other workspaces: ten Chromium workspaces grepped at once take 5-8 s warm instead of 33 s. Sharing needs an open and a release per file read; this flag turns those off too, so a single warm `rg` over Chromium takes 0.4-0.5 s instead of 1.0-1.1 s. See [Differences from a checkout](#differences-from-a-checkout). |
+| `--no-share-inodes` | off (shared) | Give every workspace file an inode of its own. By default a file unchanged from its workspace's base shares its inode, and its page cache, with the same file at the same path in other workspaces: ten Chromium workspaces grepped at once take about 8 s warm instead of 32 s. Sharing needs an open and a release per file read; this flag turns those off too, so a single warm `rg` over Chromium takes 0.4-0.5 s instead of 1.0-1.1 s. See [Differences from a checkout](#differences-from-a-checkout). |
 | `--threads N` | 6 (also for 0) | FUSE worker threads (uncached files of 16 KiB or more outside views decompress instead on a pool of one thread per CPU). None waits on a busy workspace or for a resting view to wake: those requests park on threads of the workspace's or view's own. |
 
 A workspace can have its own prewarm mode, kept across remounts in the branch's
@@ -843,8 +843,7 @@ The table predates shared inodes: it matches `--no-share-inodes`. By default
 every file read costs an open and a release, in snapshots too. A repeated
 `rg` in a workspace takes 1.0-1.1 s (the first 3.3 s); `find` and `git
 status` open no files and are unchanged. In exchange, workspaces of nearby
-commits share page cache: `rg` in ten Chromium workspaces at once takes
-11.5-12 s first and 5-8 s repeated, instead of 32-33 s.
+commits share page cache (see [Many at once](#many-at-once)).
 
 The slow first `rg` is the cost of decompressing and caching every file it
 reads; later reads come from the kernel page cache, which snapshots share for
@@ -906,3 +905,28 @@ every commit for `changes -- PATH`'s `for-each-ref --no-merged` (9 s on Chromium
 off, use git's settings: `maintenance.commit-graph.auto=0` (gitfold leaves the commit-graph to
 you), `maintenance.auto=false` (git's automatic maintenance off, gitfold's too), or
 `core.commitGraph=false` (git doesn't use one at all).
+
+### Many at once
+
+Ten workspaces or `git worktree`s of Chromium's `HEAD~1..10`, one `rg` in each
+at once, on a machine with 67 GB of RAM (seconds, fastest to slowest; two
+runs each, one for `--no-share-inodes`):
+
+| | first `rg` | repeated `rg` | kernel inodes |
+|---|---:|---:|---:|
+| native worktrees | 13.4-15.0 | 12.4-13.7 | ~5.6M (inferred: one per file per checkout) |
+| workspaces | 12.1-12.3 | 7.9-8.2 | 1.0M |
+| workspaces, `--no-share-inodes` | 31.5-31.6 | 32.1-32.3 | 5.6M |
+
+Ten worktrees hold 44 GB of files, more than this machine kept cached, so
+they evict each other and a repeated search is little faster than the first.
+Workspaces share one copy of each file unchanged from their bases: about 7
+GB of page cache, and one kernel inode per file, not one per file per
+checkout. Without sharing, each workspace caches its own copy, and a miss
+costs a decompression instead of a disk read. With enough free memory to keep
+every worktree cached, worktrees would win: one warm `rg` takes 0.37 s
+natively against 1.0 s in a workspace. Native kernel caches can't be dropped
+without root, so the native first `rg` starts with its directories cached.
+`find` is slower: 1.05 s repeated in ten workspaces at once against 0.63 s
+natively. Details: [bench/RESULTS.md](../bench/RESULTS.md), "many workspaces
+against native worktrees".
