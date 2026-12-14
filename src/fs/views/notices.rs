@@ -532,8 +532,9 @@ fn built_on(child: &str, parent: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_repo::{branch, commit, private, run, tip};
+    use super::super::merge::private;
     use super::*;
+    use crate::test_repo::{branch, commit, run, tip};
 
     fn id(hex: &str) -> ObjectId {
         ObjectId::from_hex(hex.as_bytes()).unwrap()
@@ -654,7 +655,7 @@ mod tests {
                 from: id(from),
                 to: id(to),
             };
-            let found = own_paths(&super::super::test_repo::git_dir(), &tree, &step).unwrap();
+            let found = own_paths(&crate::test_repo::git_dir(), &tree, &step).unwrap();
             found.map(|(paths, took)| (paths.iter().map(<[u8]>::to_vec).collect::<Paths>(), took))
         };
         assert_eq!(own(&c0, &a1), Some((paths(&["a"]), false)));
@@ -676,7 +677,7 @@ mod tests {
         ]);
         assert_eq!(own(&a1, &merge), None);
         // Its own commits pushed (before the check): still its own.
-        super::super::test_repo::remote_branch("origin/n1-a", &a1);
+        crate::test_repo::remote_branch("origin/n1-a", &a1);
         assert_eq!(own(&c0, &a1), Some((paths(&["a"]), false)));
         // A reset back: nothing.
         assert_eq!(own(&a1, &c0), None);
@@ -686,7 +687,7 @@ mod tests {
     fn the_roots_commits_on_a_remote_are_no_ones() {
         let c0 = commit(None, &[("u", Some("u\n")), ("l", Some("l\n"))]);
         let u1 = commit(Some(&c0), &[("u", Some("u1\n"))]);
-        super::super::test_repo::remote_branch("origin/n2-root", &u1);
+        crate::test_repo::remote_branch("origin/n2-root", &u1);
         let l1 = commit(Some(&u1), &[("l", Some("l1\n"))]);
         let tree = Tree::of(Default::default(), Some("n2-root".into()), |_| true);
         let own = |from: &str, to: &str| {
@@ -695,7 +696,7 @@ mod tests {
                 from: id(from),
                 to: id(to),
             };
-            let found = own_paths(&super::super::test_repo::git_dir(), &tree, &step).unwrap();
+            let found = own_paths(&crate::test_repo::git_dir(), &tree, &step).unwrap();
             found.map(|(paths, _)| paths.iter().map(<[u8]>::to_vec).collect::<Paths>())
         };
         // Fast-forwarded to its upstream (a pull): nothing of its own.
@@ -706,7 +707,7 @@ mod tests {
 
     #[test]
     fn whose_work_meets() {
-        super::super::test_repo::git_dir(); // the repository open
+        crate::test_repo::git_dir(); // the repository open
         let stored = [("ui", "api"), ("web", "main"), ("css", "web")];
         let stored = (stored.iter())
             .map(|(b, p)| (b.to_string(), format!("refs/heads/{p}")))

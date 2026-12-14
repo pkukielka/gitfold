@@ -1026,3 +1026,34 @@ pool chosen only for uncached files, view reads off the pool): 6 threads 2888 /
 The daemon's unmount log line renames `io_ms` and `max_inflight` to `read_ms` and
 `max_reads_pending`: a read now counts until its reply, which for large files waits on the
 pool, so the figures aren't comparable with older logs.
+
+## 2026-12-14, the store's tables read without locks
+
+`write_index` held the store's two read locks for a whole index build (70-350 ms on
+Chromium). A tree load's writer then waited, and parking_lot queues new readers behind a
+waiting writer, so lookups waited for the rest of the build. Tables and file records are
+now append-only vectors read without locks (`src/append.rs`). `bench/store.sh` on
+Chromium, two runs each:
+
+| build                     | index builds (ms) | anon MB (1 / 4 snapshots) | find during opens | far load (14,925 trees) |
+|---------------------------|-------------------|---------------------------|-------------------|-------------------------|
+| `main` (91e2873), locked  | 71-75, then 82-86 | 63-64 / 65-66             | 524-585 ms        | 215-271 ms              |
+| `boxcar` vectors          | 81-83, then 89-95 | 66-67 / 68                | 456-477 ms        | 107-118 ms              |
+| `AppendVec` with `View`s  | 71-76, then 83-87 | 63 / 64-65                | 472-489 ms        | 113-122 ms              |
+
+The first index build is `@HEAD`'s; the next three are `@HEAD~1..3`, opened one by one.
+"Find during opens" is a `find` in `@HEAD/chrome` while `@HEAD~20000` (trees not yet
+stored) and `@HEAD~1..3` (index builds) open at once. The `boxcar` row comes from the
+same steps run by hand, before the script. Opening only nearby snapshots (`@HEAD~4..6`)
+showed no stall: a `find` took 452-486 ms with `boxcar` and 454-475 ms on `main`. The
+stall needs a load of many new trees beside an index build.
+
+`boxcar` puts a flag in every slot, which grew a file record from 32 to 40 bytes and slowed
+the index build by ~10%. Unchecked reads didn't help, so the layout is the likely cost.
+`AppendVec` publishes a length instead, and walks read through a `View` taken once.
+
+`malloc_trim`, timed: the idle trimmer's 0.09 ms, a snapshot's 0.06-12 ms (mostly under
+5 ms; run on the opens and view threads, never a request thread). Left as is.
+
+`bench/threads.sh 6` with the `boxcar` build: 2592-2646 / 2657-3017 / 451-462 /
+957-1004 / 3861-3912, on par with phase 4's runs.

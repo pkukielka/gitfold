@@ -273,7 +273,7 @@ impl Walk<'_> {
         let table = tree.map(|t| self.store.tree(t));
         let lists = self.ignore.patterns.len();
         if ignoring == Ignoring::Match {
-            self.add_gitignore(dir, table.as_deref())?;
+            self.add_gitignore(dir, table)?;
         }
         for entry in entries {
             let entry = entry?;

@@ -217,8 +217,8 @@ pub fn refs(
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_repo::{branch, commit, remote_branch, write_ref};
     use super::*;
+    use crate::test_repo::{branch, commit, remote_branch, write_ref};
 
     fn tree(pairs: &[(&str, &str)]) -> Tree {
         let stored = (pairs.iter())

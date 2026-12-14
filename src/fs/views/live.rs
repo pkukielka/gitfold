@@ -104,8 +104,9 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
 
-    use super::super::test_repo::{commit, private, run_in, worktree};
+    use super::super::merge::private;
     use super::*;
+    use crate::test_repo::{commit, run_in, worktree};
 
     /// The worktree's index.
     fn index_of(dir: &Path) -> PathBuf {
