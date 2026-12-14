@@ -530,7 +530,7 @@ mod tests {
         let m = view("g4-api", &[("g4-ui", "g4-api"), ("g4-web", "g4-api")]);
         let tree = m.tree.to_string();
         // Its own objects only: no alternates there.
-        let there = std::process::Command::new("git")
+        let there = crate::spawn::command("git")
             .arg("--git-dir")
             .arg(crate::test_repo::git_dir())
             .args(["cat-file", "-e", &tree])

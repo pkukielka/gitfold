@@ -17,6 +17,7 @@ mod procs;
 mod refusal;
 mod settings;
 mod shell;
+mod spawn;
 mod state;
 mod store;
 #[cfg(test)]
@@ -254,6 +255,8 @@ fn run() -> Result<i32> {
     unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024) };
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,fuser=error"))
         .init();
+    // Before any thread: what everything started gets (see `spawn`).
+    spawn::init();
     let cli = Cli::parse();
     // As `git -C`: everything (relative paths too) as if started there.
     if let Some(dir) = &cli.dir {

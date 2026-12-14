@@ -20,7 +20,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::{Weak, mpsc};
-use std::thread;
 use std::time::Instant;
 
 use anyhow::{Result, anyhow};
@@ -49,31 +48,29 @@ pub struct Step {
 /// are one per branch: from its first to its last.
 pub fn spawn(views: Weak<Views>) -> mpsc::Sender<Step> {
     let (send, steps) = mpsc::channel::<Step>();
-    let spawned = thread::Builder::new()
-        .name("notices".into())
-        .spawn(move || {
-            while let Ok(first) = steps.recv() {
-                let mut queued = vec![first];
-                for step in steps.try_iter() {
-                    match queued.iter_mut().find(|q| q.branch == step.branch) {
-                        Some(q) => q.to = step.to,
-                        None => queued.push(step),
-                    }
-                }
-                let Some(views) = views.upgrade() else { return };
-                for step in queued {
-                    let started = Instant::now();
-                    if let Err(e) = check(&views, &step) {
-                        warn!("conflict notices: {} at {}: {e:#}", step.branch, step.to);
-                    }
-                    let took = started.elapsed();
-                    debug!(
-                        "conflict notices: {} at {}: checked in {took:?}",
-                        step.branch, step.to
-                    );
+    let spawned = crate::spawn::thread("notices", move || {
+        while let Ok(first) = steps.recv() {
+            let mut queued = vec![first];
+            for step in steps.try_iter() {
+                match queued.iter_mut().find(|q| q.branch == step.branch) {
+                    Some(q) => q.to = step.to,
+                    None => queued.push(step),
                 }
             }
-        });
+            let Some(views) = views.upgrade() else { return };
+            for step in queued {
+                let started = Instant::now();
+                if let Err(e) = check(&views, &step) {
+                    warn!("conflict notices: {} at {}: {e:#}", step.branch, step.to);
+                }
+                let took = started.elapsed();
+                debug!(
+                    "conflict notices: {} at {}: checked in {took:?}",
+                    step.branch, step.to
+                );
+            }
+        }
+    });
     if let Err(e) = spawned {
         warn!("conflict notices: can't start their thread: {e}");
     }

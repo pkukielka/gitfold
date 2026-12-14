@@ -1,5 +1,15 @@
 # Commands print through `out!`/`outln!`/`out::buffered` (src/out.rs), which
 # end quietly when stdout's reader is gone; std's stdout would panic or fail.
+# Threads, pools and processes start through src/spawn.rs, which gives them
+# every CPU: one started while serving a request would inherit its pinned
+# request thread's one CPU (`--io-uring`).
 disallowed-methods = [
     { path = "std::io::stdout", reason = "print with out!/outln!/out::buffered (src/out.rs)" },
+    { path = "std::thread::spawn", reason = "start threads with spawn::thread (src/spawn.rs)" },
+    { path = "std::thread::Builder::spawn", reason = "start threads with spawn::thread (src/spawn.rs)" },
+    { path = "std::thread::Builder::spawn_scoped", reason = "start threads with spawn::scoped (src/spawn.rs)" },
+    { path = "std::thread::Scope::spawn", reason = "start threads with spawn::scoped (src/spawn.rs)" },
+    { path = "std::process::Command::new", reason = "start processes with spawn::command (src/spawn.rs)" },
+    { path = "std::thread::Builder::spawn_unchecked", reason = "start threads with spawn::thread (src/spawn.rs)" },
+    { path = "rayon::ThreadPoolBuilder::new", reason = "build pools with spawn::pool (src/spawn.rs)" },
 ]

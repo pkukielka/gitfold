@@ -7,7 +7,7 @@ use std::fs::{self, OpenOptions};
 use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -56,10 +56,17 @@ pub struct MountArgs {
     /// ~/.local/state/gitfold/<mount point>.log).
     #[arg(long)]
     pub log: Option<PathBuf>,
-    /// FUSE worker threads (6 if unset or 0). At most half of them wait
-    /// for a resting view to wake.
+    /// FUSE worker threads (6 if unset or 0).
     #[arg(long)]
     pub threads: Option<usize>,
+    /// Serve requests over FUSE-over-io_uring: a ring per CPU, each served on
+    /// its CPU (--threads then doesn't apply). Needs Linux 6.14 or later with
+    /// the fuse module's `enable_uring` parameter set (root: echo Y >
+    /// /sys/module/fuse/parameters/enable_uring); otherwise the mount serves
+    /// over /dev/fuse as without it. Experimental: many requests waiting on a
+    /// busy workspace can stall, or hang, the mount (ARCHITECTURE.md).
+    #[arg(long)]
+    pub io_uring: bool,
     /// Have the kernel send open/release for every file (slower; for
     /// benchmarks: bench/opens.sh).
     #[arg(long, hide = true)]
@@ -91,6 +98,9 @@ impl MountArgs {
             format!("--prewarm-walks={}", self.prewarm_walks),
         ];
         flags.extend(self.threads.map(|n| format!("--threads={n}")));
+        if self.io_uring {
+            flags.push("--io-uring".into());
+        }
         flags.extend(
             self.prewarm_threads
                 .map(|n| format!("--prewarm-threads={n}")),
@@ -149,7 +159,7 @@ fn mount_again(common_dir: &Path, mountpoint: &Path, flags: &[String]) -> Result
     fs::create_dir_all(mountpoint)
         .with_context(|| format!("creating mount point {}", mountpoint.display()))?;
     let stderr = std::io::stderr().as_fd().try_clone_to_owned()?;
-    let status = Command::new(std::env::current_exe()?)
+    let status = crate::spawn::command(std::env::current_exe()?)
         .arg("mount")
         .args(flags)
         .arg("--")
@@ -193,6 +203,7 @@ pub fn mount(args: MountArgs) -> Result<()> {
             repo: args.repo,
             mountpoint,
             threads: args.threads,
+            io_uring: args.io_uring,
             kernel_open: args.kernel_open,
             prewarm: args.prewarm,
             prewarm_threads: args.prewarm_threads,
@@ -240,7 +251,7 @@ fn start(mountpoint: &Path, log: &Path) -> Result<()> {
         .open(log)
         .with_context(|| format!("opening {}", log.display()))?;
     let ours_from = out.metadata()?.len() as usize;
-    let mut command = Command::new(std::env::current_exe()?);
+    let mut command = crate::spawn::command(std::env::current_exe()?);
     command
         .args(daemon_args(std::env::args_os().skip(1)))
         .env(RECORDED_BY_PARENT, "1")

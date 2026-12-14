@@ -169,7 +169,8 @@ recorded() { for _ in $(seq 100); do [ "$(mount_options)" = "$1" ] && return; sl
 remount_flags() {
 setup
 unmount_fs
-mount_fs --track-reads --prewarm none --log "$T/last.log"
+# Without MOUNT_FLAGS: the flags recorded are checked exactly.
+MOUNT_FLAGS= mount_fs --track-reads --prewarm none --log "$T/last.log"
 check "gitfold mount records its flags" recorded "--prewarm=none --prewarm-walks=2 --track-reads --log=$T/last.log"
 unmount_fs
 for i in 1 2 3; do
@@ -187,8 +188,12 @@ GITFOLD_RECORDED_BY_MOUNT=1 mount_fs --prewarm none
 check "  the daemon answering on its control socket" "$BIN" version "$MNT"
 eq "  not by the daemon it starts, at a moment after" "--prewarm=content --prewarm-walks=2" "$(mount_options)"
 unmount_fs
-mount_fs
+MOUNT_FLAGS= mount_fs
 check "an explicit gitfold mount: its own flags, recorded" recorded "--prewarm=meta --prewarm-walks=2"
+unmount_fs
+# Over io_uring, or /dev/fuse where the kernel has no rings: recorded all the same.
+MOUNT_FLAGS= mount_fs --io-uring
+check "  --io-uring too" recorded "--prewarm=meta --prewarm-walks=2 --io-uring"
 unmount_fs
 }
 # Whether output $1 says $2 and nothing about a locked file.

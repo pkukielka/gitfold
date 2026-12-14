@@ -36,24 +36,22 @@ fn check_every() -> Duration {
 
 /// Starts the thread keeping the commit-graph of `common_dir` current.
 pub fn spawn(common_dir: PathBuf) {
-    let spawned = thread::Builder::new()
-        .name("commit-graph".into())
-        .spawn(move || {
-            let mut last_error = String::new();
-            loop {
-                match keep(&common_dir) {
-                    Ok(()) => last_error.clear(),
-                    Err(e) => {
-                        let e = format!("{e:#}");
-                        if e != last_error {
-                            warn!("commit-graph: {e}");
-                            last_error = e;
-                        }
+    let spawned = crate::spawn::thread("commit-graph", move || {
+        let mut last_error = String::new();
+        loop {
+            match keep(&common_dir) {
+                Ok(()) => last_error.clear(),
+                Err(e) => {
+                    let e = format!("{e:#}");
+                    if e != last_error {
+                        warn!("commit-graph: {e}");
+                        last_error = e;
                     }
                 }
-                thread::sleep(check_every());
             }
-        });
+            thread::sleep(check_every());
+        }
+    });
     if let Err(e) = spawned {
         warn!("commit-graph: can't start its thread: {e}");
     }

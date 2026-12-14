@@ -644,7 +644,7 @@ pub const WOULD_OPEN: Errno = Errno::EAGAIN;
 /// Keeps the workspace's base at its branch tip while the workspace exists.
 fn watch(ws: Weak<Workspace>, store: Arc<Store>, branch: String) {
     let name = format!("sync {branch}");
-    let spawned = thread::Builder::new().name(name).spawn({
+    let spawned = crate::spawn::thread(name, {
         let branch = branch.clone();
         move || {
             let mut last_error = String::new();

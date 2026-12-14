@@ -137,6 +137,7 @@ Then, per request (`fs/workspace/`):
 | `src/fs/removal.rs` | removing a workspace or snapshot while mounted |
 | `src/store.rs` | shared tree tables, file ids, directory layout, index walk; what is at a path of a tree (`Lower`, `entry_at`) |
 | `src/append.rs` | `AppendVec`: the store's append-only vectors, read without locks |
+| `src/spawn.rs` | starting threads, pools and processes with the CPU set the program started with (pinned io_uring threads would pass on theirs) |
 | `src/state/mod.rs` | where a workspace's stored state is (`StateDir`: its id, state directory, registration and base pin; the files in it), ids, its base and branch files, paths below its root, paths meeting (`PathTree`), whether an upper file matches a stored one |
 | `src/state/markers.rs` | whiteouts and opaque markers, as an append-only log |
 | `src/state/reads.rs` | the read log's format (`gitfold overlaps`) |
@@ -431,6 +432,58 @@ about 0.66 s on 24 threads (6.6 GB/s, `gitfold bench-read`).
   is slow and memory-hungry on large repositories, and libgit2 bindings for Go
   are unmaintained. On monorepos the object database is the hot path, so that
   decided it for Rust + gitoxide.
+
+### FUSE over io_uring, opt-in
+
+**What:** `gitfold mount --io-uring` serves requests over FUSE-over-io_uring
+(Linux 6.14+, with the fuse module's `enable_uring` set, which takes root). The
+transport comes from a fork of fuser (pkukielka/fuser, from Skory/fuser; upstream
+has none), which falls back to `/dev/fuse` when the kernel offers no rings.
+There is a ring per CPU, each served by a thread pinned to that CPU: the kernel
+queues a request on the CPU that made it, so it is served there. A ring holds up
+to 32 requests per CPU (`RING_DEPTH`), parked ones included, because a request
+holds its entry until it is answered. `max_write` is 1 MiB, as large as the
+readahead, since every entry reserves that much address space. Entries keep
+the memory large reads touched: 24 rings can hold up to 768 MiB, and three
+concurrent scans of Chromium left the daemon 70-100 MB larger than over
+`/dev/fuse`. A smaller `RING_DEPTH` would lower that bound.
+
+Pinned threads pass their one CPU on to what they start. Threads, pools and
+processes therefore start through `spawn`, which gives them back the CPU set
+the program started with, and `clippy.toml` refuses the std and rayon calls it
+wraps. The global rayon pool is built through it before mounting, rather than
+by its first user. A process resets its CPU set only when started from a pinned
+thread: std starts a command that has a `pre_exec` by fork, not posix_spawn,
+which costs 3-11 ms in a daemon of 100-300 MB.
+
+**Why:** with `/dev/fuse`, every request thread reads from one queue, guarded
+by one lock per mount, and opens and releases add to it. Rings give each CPU its
+own queue. On Chromium (`bench/threads.sh 6`), concurrent and warm scans got
+faster. Of three `rg` at once, the slowest finished 2-4% sooner cold, or 9-12%
+with kernel opens on, and 6-9% sooner warm, or 17-18% with opens on (comparing
+the slowest scan in the two-run table, then in the third run). A single first scan
+took 1-3% longer.
+
+**Rejected:**
+
+- *Unpinned rings:* fuser spreads the CPUs' queues over fewer rings, but then a
+  ring thread serves several CPUs' requests in order, from another CPU. Six
+  rings made a first scan 21% slower than `/dev/fuse`, and 24 unpinned ones 8%
+  slower. Pinned, 24 took 2% longer.
+- *Resetting affinity where a thread starts, site by site:* about 40 sites, and
+  every new one would have to remember. The lint makes forgetting a build error.
+- *On by default:* most kernels ship with `enable_uring` off, and the transport
+  is new. The default may change once it has run longer.
+
+**Limits:** parked requests can fill a CPU's ring. The kernel queues a request
+on its CPU's ring and nowhere else, so once 32 requests from one CPU wait on a
+busy workspace or view, every later request from that CPU waits as well, for
+any path. If one of them is what the workspace waits on (a base move runs git
+through the mount), the mount hangs. `/dev/fuse` has no such limit: a parked
+request holds no thread. This has to be solved before io_uring could be the
+default. A command started from a ring thread is forked rather than
+posix_spawned, which can fail under strict overcommit (`vm.overcommit_memory=2`)
+where posix_spawn would not.
 
 ### Shared, content-addressed store
 

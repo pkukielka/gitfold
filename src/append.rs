@@ -193,14 +193,15 @@ mod tests {
         let n = 50 * FIRST;
         std::thread::scope(|s| {
             for _ in 0..3 {
-                s.spawn(|| {
+                crate::spawn::scoped(s, "reader", || {
                     while v.len() < n {
                         let len = v.len();
                         for i in (0..len).step_by(97) {
                             assert_eq!(*v[i], i as u64 * 3);
                         }
                     }
-                });
+                })
+                .unwrap();
             }
             for i in 0..n {
                 v.push(Box::new(i as u64 * 3));

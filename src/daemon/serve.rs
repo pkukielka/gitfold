@@ -23,12 +23,23 @@ use crate::prewarm::{self, Prewarm};
 /// Stated in `gitfold mount --help` (`cli::mount`) and docs/reference.md.
 const REQUEST_THREADS: usize = 6;
 
+/// Requests from one CPU in flight at once over io_uring (`--io-uring`):
+/// one held per request until it is answered, parked ones included (a
+/// waking view's, a busy workspace's), so fuser's 8 would let a few parked
+/// requests hold up the others of their CPU; the kernel queues what doesn't
+/// fit, on that CPU's ring only (a full ring can hang the mount:
+/// ARCHITECTURE.md, FUSE over io_uring). Each entry reserves `max_write`
+/// (1 MiB, `fs::GitFold::init`) of address space, made resident as large
+/// replies use it and kept so.
+const RING_DEPTH: u32 = 32;
+
 /// What `gitfold mount` says about the daemon (see its options there).
 pub struct Options {
     pub repo: PathBuf,
     /// Checked (`daemon::check`).
     pub mountpoint: PathBuf,
     pub threads: Option<usize>,
+    pub io_uring: bool,
     pub kernel_open: bool,
     pub prewarm: Prewarm,
     pub prewarm_threads: Option<usize>,
@@ -46,6 +57,7 @@ pub fn run(options: Options) -> Result<()> {
         repo,
         mountpoint,
         threads,
+        io_uring,
         kernel_open,
         prewarm,
         prewarm_threads,
@@ -87,6 +99,19 @@ pub fn run(options: Options) -> Result<()> {
     let request_threads = threads.filter(|&n| n > 0).unwrap_or(REQUEST_THREADS);
     config.n_threads = Some(request_threads);
     config.clone_fd = true;
+    if io_uring {
+        config.io_uring = true;
+        // A ring per CPU (fuser caps it at the CPUs the kernel has queues
+        // for), its thread pinned there: the kernel queues a request on the
+        // CPU that made it, so it is served there, without waking another
+        // (unpinned was slower: bench/RESULTS.md). What a request thread
+        // starts gets every CPU back (`spawn`). /dev/fuse, if the kernel
+        // lacks rings, serves on `request_threads`.
+        config.io_uring_rings = Some(usize::MAX);
+        config.io_uring_queue_depth = RING_DEPTH;
+        config.io_uring_pin = true;
+    }
+    crate::spawn::global_pool();
     let names = Arc::new(NameChanges::default());
     let fs = GitFold::new(
         common_dir.clone(),
@@ -109,6 +134,18 @@ pub fn run(options: Options) -> Result<()> {
     let counter = super::counts::Counter::new(common_dir.clone(), fs.store());
     let mounted = mountpoint.clone();
     let session = fuser::Session::new(fs, &mountpoint, &config)?;
+    if io_uring {
+        // fuser falls back to /dev/fuse when the kernel has no rings, or setting
+        // them up fails (its own warning, with the reason: RUST_LOG=fuser=warn).
+        match session.io_uring_rings() {
+            0 => log::warn!(
+                "--io-uring: FUSE-over-io_uring unavailable (it needs Linux 6.14 or later, \
+                 with /sys/module/fuse/parameters/enable_uring set to Y, and io_uring \
+                 allowed; RUST_LOG=fuser=warn shows why); serving over /dev/fuse"
+            ),
+            n => log::info!("serving over io_uring: {n} rings"),
+        }
+    }
     super::serving(&mountpoint);
     // Mounted: where and how commands mount it again (`cli::mount::mount_again`).
     if let Some(flags) = &flags
@@ -154,7 +191,8 @@ pub fn run(options: Options) -> Result<()> {
         // (see `fs::test_hang`), as one stuck at exit would be: `exit` must
         // still end the process.
         let path = mountpoint.join(name);
-        std::thread::spawn(move || std::fs::metadata(path));
+        crate::spawn::thread("test hang", move || std::fs::metadata(path))
+            .expect("a thread for the test's hung request");
     }
     let served = session.run();
     // Ended by `exit` (a second signal): it exits now, with its own code,

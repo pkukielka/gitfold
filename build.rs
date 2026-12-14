@@ -11,6 +11,9 @@
 //!   with uncommitted changes to the inputs: a change elsewhere, to docs say,
 //!   doesn't rerun this script, so it couldn't be told).
 
+// Runs while building, not in gitfold: `spawn` (clippy.toml) is for the program.
+#![allow(clippy::disallowed_methods)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
