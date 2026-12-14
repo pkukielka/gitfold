@@ -24,8 +24,9 @@ own branch and every reviewer any revision, side by side, without
 - **Costs only what you change.** A workspace stores just the files you edit,
   as plain files under `.git/gitfold/`, keeps them across unmounts and gitfold
   crashes, and drops them once you commit.
-- **Dozens side by side.** Snapshots of nearby revisions share memory and page
-  cache. A Chromium workspace costs about 125 MB of daemon memory.
+- **Dozens side by side.** Snapshots, and workspaces, of nearby revisions
+  share memory and page cache. A Chromium workspace costs about 125 MB of
+  daemon memory.
 - **Your repository, as is.** Works on your existing clone: no new clone, no
   server. Branches and commits are ordinary git.
 - **Agents building on each other's work.** A branch built on another takes
@@ -38,9 +39,10 @@ own branch and every reviewer any revision, side by side, without
   native; large writes, under 2x slower. A Linux kernel build is 2.5-4% slower
   than in a worktree, an incremental one 11-29% (mostly linking). See
   [Performance](docs/reference.md#performance).
-- **First reads are cold.** The first `rg` over Chromium takes about 3 s,
+- **Reads cost round trips.** The first `rg` over Chromium takes about 3 s,
   against 0.4 s natively, as gitfold decompresses files from git; later runs
-  take 0.4 s.
+  take 1.0 s, as every file opened is a round trip to gitfold (the price of
+  sharing page cache between workspaces; 0.4 s with `--no-share-inodes`).
 - **Not quite a checkout.** gitfold shows Git LFS files as pointers, doesn't
   apply `.gitattributes` filters, can't initialise submodules, and gives
   unchanged files a fixed modification time. See [Differences from a

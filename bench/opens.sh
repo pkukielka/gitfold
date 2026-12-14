@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Every open sent to the daemon (--kernel-open) vs the default
-# (FUSE_NO_OPEN): per repo, mode and command, a fresh mount of a workspace
+# Every open sent to the daemon (--kernel-open) vs none (FUSE_NO_OPEN),
+# both without shared inodes: per repo, mode and command, a fresh mount of a workspace
 # (branch gf-measure at HEAD, prewarm none), one cold run, three warm runs
 # (median), and the opens per run from the daemon's counters. Run from a
 # Claude Code Bash tool (it runs Claude Code's grep).
@@ -29,7 +29,7 @@ for repo in "$@"; do
     git -C "$repo" branch -f gf-measure HEAD >/dev/null 2>&1
     for cmd in "${ORDER[@]}"; do
         for mode in no-open open; do
-            flags="--prewarm none"; [ $mode = open ] && flags="$flags --kernel-open"
+            flags="--prewarm none --no-share-inodes"; [ $mode = open ] && flags="$flags --kernel-open"
             mkdir -p $MNT; log=/tmp/gf-measure/$name-$cmd-$mode.log
             $BIN mount --foreground $flags "$repo" $MNT >"$log" 2>&1 & pid=$!
             for _ in $(seq 200); do mountpoint -q $MNT && break; sleep 0.05; done
