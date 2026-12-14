@@ -19,8 +19,8 @@ use fuser::Errno;
 use gix::objs::tree::EntryKind;
 
 use super::times::shown_mtime;
-use super::waits::{PARK_AFTER, may_park, would_block};
 use super::{Layers, ListEntry, Obj, Workspace};
+use crate::fs::park::{PARK_AFTER, may_park, would_block};
 use crate::fsutil::{self, not_found};
 use crate::git;
 use crate::state::markers::Kind;

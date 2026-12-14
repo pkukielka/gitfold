@@ -33,6 +33,7 @@ mod content;
 mod names;
 mod offsets;
 mod opens;
+mod park;
 mod removal;
 mod snapshots;
 mod stats;
@@ -65,11 +66,12 @@ use crate::store::Store;
 use content::ContentCache;
 pub use names::NameChanges;
 use opens::Opens;
+use park::Parked;
 pub use removal::Removal;
 use snapshots::Snapshots;
 use stats::{Counters, IoTimer, bump};
 use view::Content;
-use views::{ViewDir, Views};
+use views::{Serving, ViewDir, Views};
 use workspace::{Obj, Workspace};
 use workspaces::WOULD_OPEN;
 pub use workspaces::Workspaces;
@@ -112,8 +114,6 @@ pub struct Options {
     /// Record the files read in workspaces, unless a branch says otherwise
     /// (`workspace::reads`).
     pub track_reads: bool,
-    /// How many threads serve requests.
-    pub request_threads: usize,
 }
 
 /// The file system the kernel talks to: its state lives in `Core`, shared,
@@ -191,7 +191,6 @@ impl Core {
             opts.prewarm_threads,
             opts.track_reads,
         ));
-        views::waiting_at_most(opts.request_threads / 2);
         let views = Arc::new(Views::new(
             common_dir.clone(),
             store.clone(),
@@ -280,6 +279,17 @@ impl Core {
         }
     }
 
+    /// The view inode `ino` is in, if any, held for a request
+    /// (`ViewDir::serving`); an error: the request parks.
+    fn serving(&self, ino: u64) -> Result<Option<Serving>, Errno> {
+        self.view_of(ino).map(|v| v.serving()).transpose()
+    }
+
+    /// As `serving`, for a read (`ViewDir::reading`).
+    fn reading(&self, ino: u64) -> Result<Option<Serving>, Errno> {
+        self.view_of(ino).map(|v| v.reading()).transpose()
+    }
+
     /// The workspace and local id of a workspace entry inode (see `ws_node_ino`).
     fn ws_entry(&self, ino: u64) -> Option<(Arc<Workspace>, u64)> {
         let (slot, local) = ws_node_ino(ino)?;
@@ -302,10 +312,10 @@ fn ws_node_ino(ino: u64) -> Option<(u32, u64)> {
 }
 
 /// Answers `reply` with `answer`, unless the request running inline stopped
-/// to park (`workspace::parks`): then `reply` goes back, unanswered, to park
+/// to park (`park::parks`): then `reply` goes back, unanswered, to park
 /// with the request (`GitFold::admit`).
 fn unless_parked<R>(reply: R, answer: impl FnOnce(R)) -> Option<R> {
-    if workspace::parks() {
+    if park::parks() {
         return Some(reply);
     }
     answer(reply);
@@ -418,8 +428,9 @@ impl Filesystem for GitFold {
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
+        // As a read: the kernel caches symlinks in pages (`CACHE_SYMLINKS`).
         self.core
-            .admit(ino.0, reply, move |fs, reply| fs.readlink_now(ino, reply));
+            .admit_read(ino.0, reply, move |fs, reply| fs.readlink_now(ino, reply));
     }
 
     fn mknod(
@@ -542,7 +553,7 @@ impl Filesystem for GitFold {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        self.core.admit(ino.0, reply, move |fs, reply| {
+        self.core.admit_read(ino.0, reply, move |fs, reply| {
             fs.read_now(ino, offset, size, reply)
         });
     }
@@ -560,15 +571,15 @@ impl Filesystem for GitFold {
         reply: ReplyWrite,
     ) {
         // As `admit`, but the data is copied only to park the write.
-        let Some(ws) = self.workspace_of(ino.0) else {
-            self.write_now(ino, offset, data, reply); // parks only in a workspace
+        let Some(parked) = self.parked_of(ino.0, false) else {
+            self.write_now(ino, offset, data, reply); // parks only in a workspace or a view
             return;
         };
-        let Some(reply) = workspace::inline(|| self.write_now(ino, offset, data, reply)) else {
+        let Some(reply) = park::inline(|| self.write_now(ino, offset, data, reply)) else {
             return;
         };
         let (core, data) = (Arc::clone(&self.core), data.to_vec());
-        ws.park(Box::new(move || {
+        parked.park(Box::new(move || {
             core.write_now(ino, offset, &data, reply); // waits there
         }));
     }
@@ -669,11 +680,11 @@ impl Filesystem for GitFold {
     }
 }
 
-/// The requests that may wait on a workspace's lock, which a busy workspace
-/// parks (see `GitFold::admit`): answered here, on a request thread or the
-/// workspace's parked-request thread. Every handler reaching a workspace's
-/// lock goes through `admit`; the others (mknod, link, flush, statfs, forget
-/// ...) don't wait on it.
+/// The requests that may wait in a workspace (its lock, a copy) or a view
+/// (its wake, a swap), which park there instead (`Core::admit`, `fs::park`):
+/// answered here, on a request thread or the workspace's or view's
+/// parked-request thread. Every handler that may wait so goes through
+/// `admit`; the others (mknod, link, flush, statfs, forget ...) don't.
 impl Core {
     // fuser's `setattr`, less what it doesn't use.
     #[allow(clippy::too_many_arguments)]
@@ -844,11 +855,12 @@ impl Core {
         reply: ReplyData,
     ) -> Option<ReplyData> {
         bump(&self.counters.read);
-        let view = self.view_of(ino.0);
-        let serving = view.as_deref().map(ViewDir::reading);
+        let Ok(serving) = self.reading(ino.0) else {
+            return Some(reply); // parks
+        };
         let timer = IoTimer::start(&self.counters);
         let content = self.content(ino, offset, size);
-        if workspace::parks() {
+        if park::parks() {
             return Some(reply);
         }
         let whole = move |data: &[u8], reply: ReplyData| {
@@ -918,7 +930,7 @@ impl Core {
 
     /// Answers the lookup here, unless it would open something (`WOULD_OPEN`):
     /// then on an open thread (`fs::opens`), which may fetch. Its reply back
-    /// if it stopped to park (`workspace::parks`).
+    /// if it stopped to park (`park::parks`).
     fn lookup_or_open(
         self: &Arc<Self>,
         parent: INodeNo,
@@ -927,7 +939,7 @@ impl Core {
     ) -> Option<ReplyEntry> {
         bump(&self.counters.lookup);
         let reply = self.lookup_now(parent, name, reply, false)?;
-        if workspace::parks() {
+        if park::parks() {
             return Some(reply);
         }
         // One open per name: a namespace's inode stands for its path.
@@ -950,7 +962,7 @@ impl Core {
 
     /// Answers the lookup; without `open`, returns its reply where it would
     /// open something (`WOULD_OPEN`), or it stopped to park
-    /// (`workspace::parks`); with `open`, always None.
+    /// (`park::parks`); with `open`, always None.
     fn lookup_now(
         &self,
         parent: INodeNo,
@@ -958,8 +970,9 @@ impl Core {
         reply: ReplyEntry,
         open: bool,
     ) -> Option<ReplyEntry> {
-        let view = self.view_of(parent.0);
-        let _serving = view.as_deref().map(ViewDir::serving);
+        let Ok(_serving) = self.serving(parent.0) else {
+            return Some(reply); // parks
+        };
         let names_dir = self.is_names_dir(parent.0);
         let names_before = names_dir.then(|| self.name_count());
         if parent.0 == inode::ROOT && test_hang().is_some_and(|hang| name == hang) {
@@ -972,7 +985,7 @@ impl Core {
         let result = self.lookup_attr(parent, name.as_bytes(), open);
         // Only `resolve` says so: in the root and namespace directories (an
         // EAGAIN elsewhere is an error).
-        if (names_dir && !open && result == Err(WOULD_OPEN)) || workspace::parks() {
+        if (names_dir && !open && result == Err(WOULD_OPEN)) || park::parks() {
             return Some(reply);
         }
         // The lookup opened a snapshot or workspace, or a namespace on the
@@ -1004,16 +1017,18 @@ impl Core {
 
     fn getattr_now(&self, ino: INodeNo, reply: ReplyAttr) -> Option<ReplyAttr> {
         bump(&self.counters.getattr);
-        let view = self.view_of(ino.0);
-        let _serving = view.as_deref().map(ViewDir::serving);
+        let Ok(_serving) = self.serving(ino.0) else {
+            return Some(reply); // parks
+        };
         let result = self.attr(ino.0);
         unless_parked(reply, |reply| reply_attr(result, reply))
     }
 
     fn readlink_now(&self, ino: INodeNo, reply: ReplyData) -> Option<ReplyData> {
         bump(&self.counters.readlink);
-        let view = self.view_of(ino.0);
-        let _serving = view.as_deref().map(ViewDir::serving);
+        let Ok(_serving) = self.reading(ino.0) else {
+            return Some(reply); // parks
+        };
         let result = self.link_target(ino);
         unless_parked(reply, |reply| match result {
             Ok(data) => reply.data(&data),
@@ -1030,8 +1045,9 @@ impl Core {
         mut reply: ReplyDirectory,
     ) -> Option<ReplyDirectory> {
         bump(&self.counters.readdir);
-        let view = self.view_of(ino.0);
-        let _serving = view.as_deref().map(ViewDir::serving);
+        let Ok(_serving) = self.serving(ino.0) else {
+            return Some(reply); // parks
+        };
         let result = self.for_each_entry(ino, offset, false, |next, child, name, attr| {
             reply.add(INodeNo(child), next, attr.kind, OsStr::from_bytes(name))
         });
@@ -1048,8 +1064,9 @@ impl Core {
         mut reply: ReplyDirectoryPlus,
     ) -> Option<ReplyDirectoryPlus> {
         bump(&self.counters.readdir);
-        let view = self.view_of(ino.0);
-        let _serving = view.as_deref().map(ViewDir::serving);
+        let Ok(_serving) = self.serving(ino.0) else {
+            return Some(reply); // parks
+        };
         let result = self.for_each_entry(ino, offset, true, |next, child, name, attr| {
             reply.add(
                 INodeNo(child),
@@ -1069,36 +1086,62 @@ impl Core {
 
 impl Core {
     /// Runs request `job` with its `reply` inline, or parks it on the
-    /// workspace inode `ino` is in if it stops where it would wait (`job`
-    /// gives its reply back; see `workspace::waits`). Parked, it runs again
-    /// from the start on the workspace's thread.
+    /// workspace or view inode `ino` is in if it stops where it would wait
+    /// (`job` gives its reply back; see `fs::park`). Parked, it runs again
+    /// from the start on that one's thread.
     fn admit<R: Send + 'static>(
         self: &Arc<Self>,
         ino: u64,
         reply: R,
         job: impl Fn(&Arc<Core>, R) -> Option<R> + Send + 'static,
     ) {
-        let Some(ws) = self.workspace_of(ino) else {
-            job(self, reply); // parks only in a workspace
+        self.admit_on(self.parked_of(ino, false), reply, job);
+    }
+
+    /// As `admit`, for a read: in a view, parked apart (`ViewDir::reads`).
+    fn admit_read<R: Send + 'static>(
+        self: &Arc<Self>,
+        ino: u64,
+        reply: R,
+        job: impl Fn(&Arc<Core>, R) -> Option<R> + Send + 'static,
+    ) {
+        self.admit_on(self.parked_of(ino, true), reply, job);
+    }
+
+    /// As `admit`, parking on `parked`. Taken before the request runs: one
+    /// elsewhere (the root, a namespace) can't park, it waits where it is;
+    /// and a workspace being removed is still where its requests park.
+    fn admit_on<R: Send + 'static>(
+        self: &Arc<Self>,
+        parked: Option<Parked>,
+        reply: R,
+        job: impl Fn(&Arc<Core>, R) -> Option<R> + Send + 'static,
+    ) {
+        let Some(parked) = parked else {
+            job(self, reply); // parks only in a workspace or a view
             return;
         };
-        let Some(reply) = workspace::inline(|| job(self, reply)) else {
+        let Some(reply) = park::inline(|| job(self, reply)) else {
             return;
         };
         let core = Arc::clone(self);
-        ws.park(Box::new(move || {
+        parked.park(Box::new(move || {
             job(&core, reply); // waits there: never gives its reply back
         }));
     }
 
-    /// The workspace inode `ino` is in, if any.
-    fn workspace_of(&self, ino: u64) -> Option<Arc<Workspace>> {
+    /// Where requests to inode `ino` park: the workspace or view it is in
+    /// (a view's `reads` for a read).
+    fn parked_of(&self, ino: u64, read: bool) -> Option<Parked> {
         match inode::decode(ino)? {
             inode::Ino::Ws { slot, .. } => match self.workspaces.get(slot).ok()? {
-                workspaces::Slot::Workspace(ws) => Some(ws),
+                workspaces::Slot::Workspace(ws) => Some(ws.parked.clone()),
                 workspaces::Slot::Namespace(_) => None,
             },
-            _ => None,
+            _ => {
+                let view = self.view_of(ino)?;
+                Some(if read { &view.reads } else { &view.parked }.clone())
+            }
         }
     }
 }

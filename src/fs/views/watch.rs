@@ -194,7 +194,7 @@ impl Watch {
 }
 
 /// Keeps `view` current while it exists: every second, unless it rests (not
-/// accessed for `rests_after()`); an access wakes it (`ViewDir::reached`), and
+/// accessed for `rests_after()`); an access wakes it (`ViewDir::serving`), and
 /// it is refreshed at once.
 pub fn spawn(view: Weak<ViewDir>, ctx: Context, mut watch: Watch) {
     let name = format!("view {}", ctx.name);
@@ -255,8 +255,8 @@ pub fn spawn(view: Weak<ViewDir>, ctx: Context, mut watch: Watch) {
                 view.rest.woke();
             }
             // An `@live` view is walked once it first shows the workspaces
-            // (a refresh that worked): before, its walk would wait for them,
-            // taking wake slots from the requests (`ViewDir::reached`).
+            // (a refresh that worked): before, its requests would park on
+            // the view ahead of the first ones (`ViewDir::serving`).
             if walk && worked {
                 walk = false;
                 ctx.workspaces.walk(&ctx.name);

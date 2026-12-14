@@ -11,9 +11,9 @@ use std::time::{Duration, Instant, SystemTime};
 use fuser::Errno;
 use log::{error, info};
 use parking_lot::lock_api::ArcRwLockReadGuard;
-use parking_lot::{Condvar, Mutex, RawRwLock, RwLock, RwLockReadGuard};
+use parking_lot::{Condvar, Mutex, RawRwLock, RwLock};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::lives::Lives;
 use super::merge::Private;
@@ -21,6 +21,7 @@ use super::shown::{Changed, Obj, Shown};
 use super::watch::{self, Trees, Watch};
 use crate::fs::NameChanges;
 use crate::fs::offsets;
+use crate::fs::park::{self, Parked, would_block};
 use crate::fs::snapshots::load_failed;
 use crate::fs::workspace::nodes::Nodes;
 use crate::fs::workspaces::Workspaces;
@@ -43,6 +44,11 @@ impl Kind {
             Kind::Live => "live",
         }
     }
+
+    /// Its name's first letter.
+    fn initial(self) -> char {
+        self.name().chars().next().unwrap_or('?')
+    }
 }
 
 /// How long a view goes unaccessed before it rests (no refreshes): a minute,
@@ -54,16 +60,24 @@ pub fn rests_after() -> Duration {
         Duration::from_secs(secs.and_then(|s| s.parse().ok()).unwrap_or(60))
     })
 }
-/// How long the first access to a resting view waits for it to be fresh.
+/// How many threads at most run a view's parked requests, and apart its
+/// parked reads: unlike a workspace's, they needn't run in order (nothing
+/// changes; the kernel orders those that depend on each other), and each may
+/// load a tree or a blob.
+const PARKED_THREADS: usize = 4;
+
+/// How long the requests to a resting view wait for it to be fresh (parked).
 const WAKE_WAIT: Duration = Duration::from_secs(5);
 
 /// A view's rest: when it was last accessed, whether it rests, and the
-/// requests waiting for it to wake (`ViewDir::reached`, `watch`).
+/// requests waiting for it to wake (`ViewDir::serving`, `watch`).
 pub struct Rest {
     /// The last access, in milliseconds since `EPOCH`.
     accessed: AtomicU64,
     resting: AtomicBool,
-    lock: Mutex<()>,
+    /// Until when the requests to it wait for it to wake, once it was
+    /// accessed resting: `WAKE_WAIT` after the first access, for all.
+    lock: Mutex<Option<Instant>>,
     woken: Condvar,
 }
 
@@ -79,36 +93,6 @@ pub enum Tick {
     Rests,
 }
 
-/// A request waiting for a view to wake, counted: at most `waiting_at_most`
-/// at once, so that git (reading workspaces for the wake) has request threads
-/// left.
-struct Waiting;
-
-static WAITING: AtomicUsize = AtomicUsize::new(0);
-static MOST_WAITING: AtomicUsize = AtomicUsize::new(0);
-
-/// Lets `most` requests wait at once for views to wake: half the request
-/// threads (none with one).
-pub fn waiting_at_most(most: usize) {
-    MOST_WAITING.store(most, Ordering::Relaxed);
-}
-
-impl Waiting {
-    fn take() -> Option<Waiting> {
-        let most = MOST_WAITING.load(Ordering::Relaxed);
-        let taken = WAITING.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            (n < most).then_some(n + 1)
-        });
-        taken.is_ok().then_some(Waiting)
-    }
-}
-
-impl Drop for Waiting {
-    fn drop(&mut self) {
-        WAITING.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 /// Milliseconds since the first call.
 fn now_ms() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -120,39 +104,57 @@ impl Rest {
         Rest {
             accessed: AtomicU64::new(now_ms()),
             resting: AtomicBool::new(resting),
-            lock: Mutex::new(()),
+            lock: Mutex::new(None),
             woken: Condvar::new(),
         }
     }
 
     /// Accessed: if it rests, its watch is woken, and this waits for it to
-    /// be refreshed (a while at most: then it shows what it last did).
-    fn reached(&self) {
-        self.accessed(true);
-    }
-
-    /// Accessed: if it rests, its watch is woken, and with `wait` this waits
-    /// (as `reached`).
-    fn accessed(&self, wait: bool) {
-        self.accessed.store(now_ms(), Ordering::Relaxed);
-        if !self.resting.load(Ordering::Acquire) {
-            return;
+    /// be refreshed, until `WAKE_WAIT` after the wake was asked for (then
+    /// it shows what it last did). Inline, the request parks instead
+    /// (`fs::park`): a wake runs git on the workspaces, through request
+    /// threads.
+    fn reached(&self) -> Result<(), Errno> {
+        let Some(until) = self.access(true) else {
+            return Ok(());
+        };
+        if Instant::now() >= until {
+            return Ok(());
+        }
+        if park::fresh() {
+            return Err(would_block());
         }
         let mut lock = self.lock.lock();
-        self.woken.notify_all();
-        if !wait {
-            return;
-        }
-        // Not every request thread: git reads the workspaces through them.
-        let Some(_waiting) = Waiting::take() else {
-            return;
-        };
-        let until = Instant::now() + WAKE_WAIT;
         while self.resting.load(Ordering::Acquire) {
             if self.woken.wait_until(&mut lock, until).timed_out() {
                 break;
             }
         }
+        Ok(())
+    }
+
+    /// Accessed, by a request that doesn't wait for a wake: if it rests,
+    /// its watch is woken.
+    fn accessed(&self) {
+        self.access(false);
+    }
+
+    /// Accessed: if it rests, its watch is woken; with `waits`, until when
+    /// requests wait for it to wake (`WAKE_WAIT` after the first that does:
+    /// one that doesn't wait doesn't shorten the others' wait).
+    fn access(&self, waits: bool) -> Option<Instant> {
+        self.accessed.store(now_ms(), Ordering::Relaxed);
+        if !self.resting.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut lock = self.lock.lock();
+        // Again under the lock, which `woke` takes: a deadline set past it
+        // would hold for the next wake.
+        if !self.resting.load(Ordering::Acquire) {
+            return None;
+        }
+        self.woken.notify_all();
+        waits.then(|| *lock.get_or_insert_with(|| Instant::now() + WAKE_WAIT))
     }
 
     /// For the watch: waits `interval` (unless it was woken), then says what
@@ -176,12 +178,15 @@ impl Rest {
 
     /// For the watch: it rests from now on.
     pub fn rest(&self) {
+        let mut lock = self.lock.lock();
+        *lock = None; // its next wake waits anew
         self.resting.store(true, Ordering::Release);
     }
 
     /// For the watch: refreshed after a wake; the requests waiting go on.
     pub fn woke(&self) {
-        let _lock = self.lock.lock();
+        let mut lock = self.lock.lock();
+        *lock = None; // the next wake waits anew
         self.resting.store(false, Ordering::Release);
         self.woken.notify_all();
     }
@@ -231,7 +236,17 @@ pub struct ViewDir {
     /// Taken shared by requests while they are served, exclusively by
     /// `swap` to wait for them.
     gate: Arc<RwLock<()>>,
+    /// Its requests parked, waiting for it to wake or for a swap, run on
+    /// threads of its own (`fs::park`).
+    pub parked: Parked,
+    /// Its reads (and readlinks) parked, waiting for a swap: apart, not
+    /// behind requests waiting for a wake (the wake tells the kernel to drop
+    /// pages, which may wait for those: the kernel locks a page it reads).
+    pub reads: Parked,
 }
+
+/// A view held for a request (`ViewDir::serving`).
+pub type Serving = ArcRwLockReadGuard<RawRwLock, ()>;
 
 impl ViewDir {
     pub fn shown(&self) -> Arc<Shown> {
@@ -257,25 +272,27 @@ impl ViewDir {
     }
 
     /// Held while a request in it is served and replied to (`swap`), once
-    /// it is awake (`reached`).
-    pub fn serving(&self) -> RwLockReadGuard<'_, ()> {
-        self.reached();
-        self.gate.read()
+    /// it is awake (`Rest::reached`). Inline, a request that would wait for
+    /// either parks instead (`fs::park`).
+    pub fn serving(&self) -> Result<Serving, Errno> {
+        self.rest.reached()?;
+        self.gate()
     }
 
-    /// Held while a read in it is served: as `serving`, but a read doesn't
-    /// wait for a resting view to wake. It holds a page of the file, which
-    /// the wake tells the kernel to drop (the lookups and attributes before
-    /// it waited). Owned: a read's reply runs where its file's load ends,
+    /// Held while a read (or a readlink) in it is served: as `serving`, but
+    /// it doesn't wait for a resting view to wake, and may answer from what
+    /// the view last showed. It holds a page of the file (a symlink's too),
+    /// which the wake tells the kernel to drop; waiting, it would hold the
+    /// wake up. The lookups and attributes before it waited. Owned: a read's reply runs where its file's load ends,
     /// which can be a loading thread that read's own load waited for.
-    pub fn reading(&self) -> ArcRwLockReadGuard<RawRwLock, ()> {
-        self.rest.accessed(false);
-        self.gate.read_arc()
+    pub fn reading(&self) -> Result<Serving, Errno> {
+        self.rest.accessed();
+        self.gate()
     }
 
-    /// The view was accessed (`Rest::reached`).
-    pub fn reached(&self) {
-        self.rest.reached();
+    /// The gate, shared: inline, not past a swap of over `PARK_AFTER`.
+    fn gate(&self) -> Result<Serving, Errno> {
+        park::lock_or_park(|t| self.gate.try_read_arc_for(t), || self.gate.read_arc())
     }
 
     /// The path of node `local` (`""`: the root).
@@ -456,10 +473,11 @@ impl Views {
         self.list.read().iter().find(|v| v.name == name).cloned()
     }
 
-    /// The root inode of the open view `name`, reached (`ViewDir::reached`).
+    /// The root inode of the open view `name`, accessed: a resting one is
+    /// woken, not waited for (the requests in it are, `ViewDir::serving`).
     pub fn existing(&self, name: &str) -> Option<u64> {
         let view = self.find(name)?;
-        view.reached();
+        view.rest.accessed();
         Some(inode::view(view.slot, 0))
     }
 
@@ -515,12 +533,24 @@ impl Views {
             name: name.to_string(),
             parent,
             // An `@live` view opens with the tips: its first requests wait for
-            // the workspaces (`ViewDir::reached`).
+            // the workspaces (`ViewDir::serving`).
             rest: Rest::new(kind == Kind::Live),
             shown: RwLock::new(Arc::new(shown)),
             nodes: Mutex::default(),
             listings: Mutex::default(),
             gate: Arc::default(),
+            // Threads named short (15 bytes show): `pc api` for
+            // `@committed/api`'s requests, `rc api` for its reads.
+            parked: Parked::with_threads(
+                format!("view {name}"),
+                format!("p{} {branch}", kind.initial()),
+                PARKED_THREADS,
+            ),
+            reads: Parked::with_threads(
+                format!("view {name} reads"),
+                format!("r{} {branch}", kind.initial()),
+                PARKED_THREADS,
+            ),
         });
         list.push(view.clone());
         *self.mtime.lock() = SystemTime::now();

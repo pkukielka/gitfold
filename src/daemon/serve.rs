@@ -96,7 +96,6 @@ pub fn run(options: Options) -> Result<()> {
             prewarm,
             prewarm_threads: prewarm_threads.unwrap_or(prewarm::THREADS.min(cpus / 2).max(1)),
             track_reads,
-            request_threads,
         },
         names.clone(),
     );

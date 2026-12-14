@@ -28,4 +28,4 @@ mod test_repo;
 mod watch;
 
 pub use notices::{Step, spawn as notices};
-pub use serve::{Item, Kind, ViewDir, Views, waiting_at_most};
+pub use serve::{Item, Kind, Serving, ViewDir, Views};

@@ -21,17 +21,18 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use log::error;
 use parking_lot::{Condvar, Mutex};
 
+use super::park::{Job, guarded};
+
 /// Opens running at once; more queue.
 pub const THREADS: usize = 16;
 
 /// A lookup, with its reply.
-pub type Lookup = Box<dyn FnOnce() + Send>;
+pub type Lookup = Job;
 
 pub struct Opens {
     /// None if no thread started: lookups open on the request thread.
@@ -132,13 +133,6 @@ impl Queue {
                 self.ready.wait(&mut state);
             }
         }
-    }
-}
-
-/// `lookup`; one that panics drops its reply, which answers EIO.
-fn guarded(lookup: Lookup) {
-    if catch_unwind(AssertUnwindSafe(lookup)).is_err() {
-        error!("a job off the request threads (an open, an fsync) panicked");
     }
 }
 

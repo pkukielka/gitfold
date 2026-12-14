@@ -685,13 +685,13 @@ Example: deleting `src/a.c` appends a whiteout for it; `mkdir src` after
   only through `open`, and enabling opens for the mount made warm snapshot reads
   ~4x slower (spark `rg` 42 to 177 ms).
 - *A workspace's requests never wait on a request thread*
-  (`workspace::waits`). A request that would wait is parked: queued on the
-  workspace with its reply and run, in order, by a thread of the
-  workspace's own, while the request thread serves others. It would wait
-  for the workspace's lock, held by a base move, a removal or a large
-  change, or for a copy: a whole file to copy up, a directory copied on
-  rename. An earlier version let up to half the request threads block
-  before parking, so a slow disk or a long base move still held them.
+  (`fs::park`; a view's likewise, see Views). A request that would wait is
+  parked: queued on the workspace with its reply and run, in order, by a
+  thread of the workspace's own, while the request thread serves others.
+  It would wait for the workspace's lock, held by a base move, a removal or
+  a large change, or for a copy: a whole file to copy up, a directory
+  copied on rename. An earlier version let up to half the request threads
+  block before parking, so a slow disk or a long base move still held them.
   - Every request runs inline first, even with requests parked: those are
     not answered yet, so overtaking them breaks no order a caller could
     see. Where it would wait for a lock over 5 ms, or copy, it stops before
@@ -953,19 +953,35 @@ workspaces.
 
 A view is walked once when it opens, as a snapshot is (the mount's
 `--prewarm` mode, threads and walk limit; an `@live` view once it shows its
-live trees: its walk would take the wake slots from the first requests), so
+live trees: before, its requests would queue ahead of the first ones), so
 a first `find` or `rg` doesn't pay for the metadata; not when it wakes
 (what changed meanwhile, the kernel was told to forget).
 
 A view not accessed for a minute rests: its thread reads nothing until an
 access wakes it. Its entries and attributes are cached long, `@live`'s too;
 when it rests, the kernel forgets its root's entry, so the next path through
-it asks again, and a listing in it always asks gitfold. The first access to a
-resting view waits up to 5 s for it to be refreshed, at most half the request
-threads at once (git reads the workspaces through the others; with one thread
-nothing waits). `@live` once cached its entries for 1 s, so that every access
-reached gitfold: a warm `rg` on Chromium then cost 280k lookups (1.4 s vs
-0.35 s).
+it asks again, and a listing in it always asks gitfold. That lookup wakes it
+and is answered at once. No request thread waits for the wake, since git
+reads the workspaces through them:
+
+- The requests in the view park on its own threads (`fs::park`), up to 4: a
+  view's requests needn't run in order, as nothing in it changes. They wait
+  until it is refreshed, at most 5 s after the first of them parked, then
+  all see what it last showed. A deadline per request would drain the queue
+  one request per 5 s behind a slow wake.
+- Reads and readlinks wait only for a swap, not for a wake, and park apart.
+  Queued behind the requests waiting for the wake, a read would hold the
+  wake up: the wake tells the kernel to drop pages, and the kernel holds the
+  page a read fills (a symlink's too) until it is answered.
+- Reads still load their content on the request thread: on the loading
+  pool, a swap would wait for the pool's backlog.
+- Only if no thread for parked requests can start do they run, and wait, on
+  the request thread.
+
+Before, a request waited on its request thread, at most half of them at
+once, and the others were answered from the stale view. `@live` once cached
+its entries for 1 s, so that every access reached gitfold: a warm `rg` on
+Chromium then cost 280k lookups (1.4 s vs 0.35 s).
 
 **Why git's merge:** each hand-built copy of git's merge behaviour (renames,
 attributes, conflict cases) left the next difference; `merge-tree` is git's
