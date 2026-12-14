@@ -6,7 +6,6 @@
 //! per-directory array (`DirRec`).
 
 use std::cmp::Ordering;
-use std::sync::Arc;
 use std::sync::atomic::Ordering as AtomicOrdering;
 
 use anyhow::Result;
@@ -16,6 +15,7 @@ use gix::objs::tree::EntryKind;
 use parking_lot::RwLock;
 use rayon::prelude::*;
 
+use crate::append::{AppendVec, View};
 use crate::git;
 use crate::git::index::IndexWriter;
 use crate::git::promisor;
@@ -67,6 +67,8 @@ pub struct TreeTable {
     /// The entries' names, in the tree object's order (not `entries`'): only
     /// reached through each entry's offset and length.
     names: Box<[u8]>,
+    /// The tree object's id (for the index's cache tree).
+    oid: ObjectId,
     /// Index entries below this tree (files, symlinks and submodules).
     index_entries: u32,
     /// Whether the tree object was stored strictly in this order (no entry out
@@ -135,11 +137,13 @@ fn file_hash(oid: &ObjectId, kind: EntryKind) -> u64 {
     u64::from_ne_bytes(bytes) ^ kind as u64
 }
 
+/// The store's tables and file records are append-only: reads take no lock, so
+/// a lookup never waits behind a tree load, nor a load behind a long walk
+/// (`write_index`, `dir_table`). Only the maps from object ids to ids are
+/// locked, and pushes happen under their write lock.
 struct Trees {
-    tables: Vec<Arc<TreeTable>>,
-    /// The object id of each table (for the index's cache tree).
-    oids: Vec<ObjectId>,
-    ids: gix::hashtable::HashMap<ObjectId, u32>,
+    tables: AppendVec<TreeTable>,
+    ids: RwLock<gix::hashtable::HashMap<ObjectId, u32>>,
 }
 
 /// What one `load_tree` found missing.
@@ -161,26 +165,35 @@ impl Gaps {
 
 #[derive(Default)]
 struct Files {
-    recs: Vec<FileRec>,
+    recs: AppendVec<FileRec>,
     /// Indices into `recs`, hashed and compared through `recs`, so each slot is
     /// only 4 bytes (keying by (ObjectId, EntryKind) cost ~35 MB for chromium).
-    ids: HashTable<u32>,
+    ids: RwLock<HashTable<u32>>,
 }
 
 impl Files {
-    fn find(&self, hash: u64, oid: &ObjectId, kind: EntryKind) -> Option<u32> {
-        self.ids
-            .find(hash, |&id| {
-                let f = &self.recs[id as usize];
-                f.oid == *oid && f.kind == kind
-            })
-            .copied()
+    fn rec(&self, id: u32) -> &FileRec {
+        &self.recs[id as usize]
+    }
+
+    fn find(
+        &self,
+        ids: &HashTable<u32>,
+        hash: u64,
+        oid: &ObjectId,
+        kind: EntryKind,
+    ) -> Option<u32> {
+        ids.find(hash, |&id| {
+            let f = self.rec(id);
+            f.oid == *oid && f.kind == kind
+        })
+        .copied()
     }
 }
 
 pub struct Store {
-    trees: RwLock<Trees>,
-    files: RwLock<Files>,
+    trees: Trees,
+    files: Files,
 }
 
 pub struct Stats {
@@ -191,41 +204,43 @@ pub struct Stats {
 
 impl Default for Store {
     fn default() -> Self {
-        let empty = TreeTable {
+        let oid = ObjectId::empty_tree(gix::hash::Kind::Sha1);
+        let trees = Trees {
+            tables: AppendVec::default(),
+            // The real empty tree object is the same table; avoids storing it twice.
+            ids: RwLock::new([(oid, EMPTY_TREE)].into_iter().collect()),
+        };
+        let empty = trees.tables.push(TreeTable {
             entries: Box::new([]),
             names: Box::new([]),
+            oid,
             index_entries: 0,
             canonical: true,
-        };
+        });
+        debug_assert_eq!(empty as u32, EMPTY_TREE);
         Store {
-            trees: RwLock::new(Trees {
-                tables: vec![Arc::new(empty)],
-                oids: vec![ObjectId::empty_tree(gix::hash::Kind::Sha1)],
-                // The real empty tree object is the same table; avoids storing it twice.
-                ids: [(ObjectId::empty_tree(gix::hash::Kind::Sha1), EMPTY_TREE)]
-                    .into_iter()
-                    .collect(),
-            }),
+            trees,
             files: Default::default(),
         }
     }
 }
 
 impl Store {
-    pub fn tree(&self, id: u32) -> Arc<TreeTable> {
-        self.trees.read().tables[id as usize].clone()
+    pub fn tree(&self, id: u32) -> &TreeTable {
+        &self.trees.tables[id as usize]
     }
 
     pub fn file(&self, id: u32) -> Option<FileRec> {
-        self.files.read().recs.get(id as usize).copied()
+        self.files.recs.get(id as usize).copied()
     }
 
     pub fn stats(&self) -> Stats {
-        let trees = self.trees.read();
+        // One view: the counts agree while loads push.
+        let tables = self.trees.tables.view();
         Stats {
-            trees: trees.tables.len() - 1, // excluding the built-in empty table
-            entries: trees.tables.iter().map(|t| t.entries.len()).sum(),
-            files: self.files.read().recs.len(),
+            trees: tables.len() - 1, // excluding the built-in empty table
+            entries: tables.iter().map(|t| t.entries.len()).sum(),
+            files: self.files.recs.len(),
         }
     }
 
@@ -240,7 +255,7 @@ impl Store {
     /// `git::Missing` listing all of them, so one fetch can bring them; a tree
     /// that isn't complete is never stored.
     pub fn load_tree_local(&self, oid: ObjectId) -> Result<u32> {
-        if let Some(&id) = self.trees.read().ids.get(&oid) {
+        if let Some(&id) = self.trees.ids.read().get(&oid) {
             return Ok(id);
         }
         // Once per load, not once per missing object (see `with_repo_no_refresh`).
@@ -259,7 +274,7 @@ impl Store {
     /// are then recorded in `gaps`, and the incomplete trees too, so a subtree
     /// that appears at many paths is walked once.
     fn walk_tree(&self, oid: ObjectId, gaps: &Gaps) -> Result<Option<u32>> {
-        if let Some(&id) = self.trees.read().ids.get(&oid) {
+        if let Some(&id) = self.trees.ids.read().get(&oid) {
             return Ok(Some(id));
         }
         if gaps.any.load(AtomicOrdering::Relaxed) && gaps.trees.lock().contains(&oid) {
@@ -322,31 +337,27 @@ impl Store {
             }
             entries.push(entry);
         }
-        let index_entries = {
-            let trees = self.trees.read();
-            entries
-                .iter()
-                .map(|e| match e.kind {
-                    EntryKind::Tree => trees.tables[e.id as usize].index_entries,
-                    _ => 1,
-                })
-                .sum()
-        };
+        let index_entries = entries
+            .iter()
+            .map(|e| match e.kind {
+                EntryKind::Tree => self.tree(e.id).index_entries,
+                _ => 1,
+            })
+            .sum();
         let table = TreeTable {
             entries: entries.into(),
             names: names.into(),
+            oid,
             index_entries,
             canonical,
         };
 
-        let mut trees = self.trees.write();
-        if let Some(&id) = trees.ids.get(&oid) {
+        let mut ids = self.trees.ids.write();
+        if let Some(&id) = ids.get(&oid) {
             return Ok(Some(id)); // decoded concurrently by another thread
         }
-        let id = trees.tables.len() as u32;
-        trees.tables.push(Arc::new(table));
-        trees.oids.push(oid);
-        trees.ids.insert(oid, id);
+        let id = self.trees.tables.push(table) as u32;
+        ids.insert(oid, id);
         Ok(Some(id))
     }
 
@@ -354,7 +365,7 @@ impl Store {
     /// isn't in the object database.
     fn file_id(&self, oid: ObjectId, kind: EntryKind) -> Result<Option<u32>> {
         let hash = file_hash(&oid, kind);
-        if let Some(id) = self.files.read().find(hash, &oid, kind) {
+        if let Some(id) = self.files.find(&self.files.ids.read(), hash, &oid, kind) {
             return Ok(Some(id));
         }
         // Gitlink commits usually are not in this repository's object database.
@@ -366,13 +377,13 @@ impl Store {
             };
             size
         };
-        let mut files = self.files.write();
-        if let Some(id) = files.find(hash, &oid, kind) {
+        let mut ids = self.files.ids.write();
+        if let Some(id) = self.files.find(&ids, hash, &oid, kind) {
             return Ok(Some(id)); // added concurrently by another thread
         }
-        let Files { recs, ids } = &mut *files;
-        let id = recs.len() as u32;
-        recs.push(FileRec { oid, size, kind });
+        let id = self.files.recs.push(FileRec { oid, size, kind }) as u32;
+        // A growing table rehashes every id, under the lock: without atomics.
+        let recs = self.files.recs.view();
         ids.insert_unique(hash, id, |&id| {
             let f = &recs[id as usize];
             file_hash(&f.oid, f.kind)
@@ -382,7 +393,7 @@ impl Store {
 
     /// Lays out the directories of a snapshot rooted at `root` (breadth first).
     pub fn dir_table(&self, root: u32) -> Box<[DirRec]> {
-        let trees = self.trees.read();
+        let tables = self.trees.tables.view();
         let mut dirs = vec![DirRec {
             tree: root,
             first_child: 0,
@@ -390,7 +401,7 @@ impl Store {
         let mut i = 0;
         while i < dirs.len() {
             dirs[i].first_child = dirs.len() as u32;
-            for e in trees.tables[dirs[i].tree as usize].entries() {
+            for e in tables[dirs[i].tree as usize].entries() {
                 if e.is_dir() {
                     // Submodules are shown as empty directories.
                     let tree = if e.kind == EntryKind::Tree {
@@ -421,12 +432,9 @@ impl Store {
         w: &mut IndexWriter,
         ino: impl Fn(&[u8], &DirRec, &TEntry) -> u32,
     ) {
-        let trees = self.trees.read();
-        let files = self.files.read();
         let walk = IndexWalk {
-            tables: &trees.tables,
-            oids: &trees.oids,
-            files: &files.recs,
+            tables: self.trees.tables.view(),
+            files: self.files.recs.view(),
             dirs,
             ino,
         };
@@ -435,9 +443,8 @@ impl Store {
 }
 
 struct IndexWalk<'a, F> {
-    tables: &'a [Arc<TreeTable>],
-    oids: &'a [ObjectId],
-    files: &'a [FileRec],
+    tables: View<'a, TreeTable>,
+    files: View<'a, FileRec>,
     dirs: &'a [DirRec],
     ino: F,
 }
@@ -453,9 +460,7 @@ impl<F: Fn(&[u8], &DirRec, &TEntry) -> u32> IndexWalk<'_, F> {
             .iter()
             .filter(|e| e.kind == EntryKind::Tree)
             .count();
-        let valid = table
-            .canonical
-            .then(|| (table.index_entries, &self.oids[rec.tree as usize]));
+        let valid = table.canonical.then_some((table.index_entries, &table.oid));
         w.push_tree(name, valid, subtrees as u32);
         for e in table.entries() {
             let len = path.len();
@@ -515,6 +520,85 @@ impl Store {
                 return None;
             }
             at = e.id;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_repo::{commit, tip};
+
+    /// A commit on `parent` with `files` (path, content) added.
+    fn commit_with(parent: Option<&str>, files: impl Iterator<Item = (String, String)>) -> String {
+        let files: Vec<(String, String)> = files.collect();
+        let files: Vec<(&str, Option<&str>)> = (files.iter())
+            .map(|(p, c)| (p.as_str(), Some(c.as_str())))
+            .collect();
+        commit(parent, &files)
+    }
+
+    /// Trees load on several threads at once, each shared subtree stored
+    /// once, while readers walk what is stored: reads take no lock, so they
+    /// must only ever see complete tables. Whether reads overlap the pushes
+    /// is up to the scheduler (`append::tests` races reads with pushes alone).
+    #[test]
+    fn loads_and_reads_race() {
+        let shared = (0..40).map(|i| (format!("store-race/shared/{i}"), format!("s{i}")));
+        let base = commit_with(None, shared);
+        let roots: Vec<ObjectId> = (0..16)
+            .map(|n| {
+                let own = (0..20).map(|i| {
+                    (
+                        format!("store-race/own{n}/d{}/{i}", i % 4),
+                        format!("{n}.{i}"),
+                    )
+                });
+                tip(&commit_with(Some(&base), own)).tree
+            })
+            .collect();
+
+        let store = &Store::default();
+        let done = &std::sync::atomic::AtomicBool::new(false);
+        let ids = std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(move || {
+                    while !done.load(AtomicOrdering::Relaxed) {
+                        let n = store.trees.tables.len();
+                        for id in 0..n as u32 {
+                            for e in store.tree(id).entries() {
+                                match e.kind {
+                                    EntryKind::Tree => assert!(store.tree(e.id).index_entries > 0),
+                                    _ => assert!(store.file(e.id).is_some()),
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            let loads: Vec<_> = (roots.iter().chain(&roots))
+                .map(|&root| s.spawn(move || store.load_tree_local(root).unwrap()))
+                .collect();
+            // The readers stop before any failure is raised: else the scope
+            // would wait on them forever.
+            let joined: Vec<_> = loads.into_iter().map(|l| l.join()).collect();
+            done.store(true, AtomicOrdering::Relaxed);
+            joined
+        });
+        let ids: Vec<u32> = ids.into_iter().map(|id| id.unwrap()).collect();
+        // Each root loaded twice, concurrently: one id each time.
+        assert_eq!(ids[..16], ids[16..]);
+        // The shared subtree is stored once, under its object id.
+        let shared_dirs: Vec<u32> = ids[..16]
+            .iter()
+            .map(|&root| match store.entry_at(root, b"store-race/shared") {
+                Some(Lower::Tree(id)) => id,
+                _ => panic!("no shared tree"),
+            })
+            .collect();
+        assert!(shared_dirs.iter().all(|&id| id == shared_dirs[0]));
+        for (id, table) in store.trees.tables.view().iter().enumerate() {
+            assert_eq!(store.trees.ids.read().get(&table.oid), Some(&(id as u32)));
         }
     }
 }

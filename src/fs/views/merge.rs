@@ -365,10 +365,19 @@ fn parse(out: &[u8]) -> Result<(ObjectId, Found)> {
     Ok((tree, found))
 }
 
+/// The private repository of the tests' repository (`crate::test_repo`; one
+/// per process, as `git::open_private` allows).
+#[cfg(test)]
+pub(super) fn private() -> &'static Private {
+    static PRIVATE: std::sync::OnceLock<Private> = std::sync::OnceLock::new();
+    PRIVATE.get_or_init(|| Private::create(&crate::test_repo::git_dir()).unwrap())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::super::test_repo::{branch, commit, private, run};
+    use super::private;
     use super::*;
+    use crate::test_repo::{branch, commit, run};
 
     fn id(hex: &str) -> ObjectId {
         ObjectId::from_hex(hex.as_bytes()).unwrap()
@@ -523,7 +532,7 @@ mod tests {
         // Its own objects only: no alternates there.
         let there = std::process::Command::new("git")
             .arg("--git-dir")
-            .arg(super::super::test_repo::git_dir())
+            .arg(crate::test_repo::git_dir())
             .args(["cat-file", "-e", &tree])
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .status()

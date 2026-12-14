@@ -237,8 +237,8 @@ fn delta(store: &Store, from: u32, to: u32, dir: &mut Vec<u8>, out: &mut BTreeSe
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_repo::{commit, tip};
     use super::*;
+    use crate::test_repo::{commit, tip};
 
     fn tree(store: &Store, c: &str) -> u32 {
         store.load_tree(tip(c).tree).unwrap()

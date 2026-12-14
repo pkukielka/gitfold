@@ -1,5 +1,6 @@
 #[macro_use]
 mod out;
+mod append;
 mod bench;
 mod cli;
 mod daemon;
@@ -18,6 +19,8 @@ mod settings;
 mod shell;
 mod state;
 mod store;
+#[cfg(test)]
+mod test_repo;
 mod tree;
 
 use std::path::PathBuf;

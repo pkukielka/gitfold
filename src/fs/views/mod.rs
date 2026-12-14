@@ -23,8 +23,6 @@ pub mod merge;
 mod notices;
 mod serve;
 pub mod shown;
-#[cfg(test)]
-mod test_repo;
 mod watch;
 
 pub use notices::{Step, spawn as notices};

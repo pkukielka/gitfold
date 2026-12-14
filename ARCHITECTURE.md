@@ -136,6 +136,7 @@ Then, per request (`fs/workspace/`):
 | `src/fs/stats.rs` | operation counters, logged at unmount |
 | `src/fs/removal.rs` | removing a workspace or snapshot while mounted |
 | `src/store.rs` | shared tree tables, file ids, directory layout, index walk; what is at a path of a tree (`Lower`, `entry_at`) |
+| `src/append.rs` | `AppendVec`: the store's append-only vectors, read without locks |
 | `src/state/mod.rs` | where a workspace's stored state is (`StateDir`: its id, state directory, registration and base pin; the files in it), ids, its base and branch files, paths below its root, paths meeting (`PathTree`), whether an upper file matches a stored one |
 | `src/state/markers.rs` | whiteouts and opaque markers, as an append-only log |
 | `src/state/reads.rs` | the read log's format (`gitfold overlaps`) |
@@ -439,12 +440,20 @@ distinct (blob, mode) a file id. File ids live in a hashbrown `HashTable<u32>`
 that stores only the ids; hashing and equality look up the (object id, kind)
 record by id, and the first 8 bytes of the (random) object id serve as the hash.
 
+Tables and file records are append-only vectors (`append::AppendVec`), so
+reading them by id (`Store::tree`, `Store::file`, as every lookup does) takes
+no lock, and a long walk over the store, such as `write_index` (70-350 ms on
+Chromium) or `dir_table`, holds none. Only the maps from object ids to ids are
+locked, each held for one lookup or insert. A load that needs an id waits at
+most for another load's insert, which may grow the map.
+
 **Why:** snapshots of nearby commits share almost everything. Chromium commits
 ~6.5 days apart share 81% of trees and 96% of files; ~22 hours apart, over 99%.
 A new snapshot only decodes trees it hasn't seen (2-40 ms on Chromium), so
 opening it is dominated by writing its index. Daemon heap for Chromium: 59 MB
 with one snapshot, 77 MB with four (HEAD, ~1 day, ~2 days and ~1 week older),
-82 MB after reads with the idle trimmer.
+82 MB after reads with the idle trimmer. (Measured with the locked store; the
+append-only one measures 1-2 MB less, see `bench/store.sh`.)
 
 **Rejected:**
 
@@ -454,6 +463,19 @@ with one snapshot, 77 MB with four (HEAD, ~1 day, ~2 days and ~1 week older),
   heap, versus 77 MB now.
 - *`HashMap<(ObjectId, EntryKind), u32>` for file ids:* a copy of every object id
   as key cost ~35 MB on Chromium; the id-only table costs ~5 MB.
+- *One read-write lock each for tables and file records* (used before):
+  `write_index` held both read locks for the whole index build. A tree load's
+  writer then waited on it, and parking_lot's lock queues new readers behind a
+  waiting writer, so every lookup on every request thread waited for the rest
+  of the build. Letting readers skip ahead of waiting writers
+  (`read_recursive`) could starve loads under steady lookups. Shorter holds
+  would only shorten the wait. Measured on Chromium, with a load of ~15,000
+  new trees beside three index builds: the load took 215-271 ms locked,
+  113-122 ms lock-free (`bench/store.sh`).
+- *`boxcar` for the append-only vectors:* its flag per slot grew a file record
+  from 32 to 40 bytes (~3 MB more on Chromium) and slowed the index build by
+  ~10%. `AppendVec` publishes a length instead, and long walks read through a
+  `View` taken once; the index build stays within ~2% of the locked store's.
 
 ### Inode numbers: computed for snapshots, path-derived for workspaces
 

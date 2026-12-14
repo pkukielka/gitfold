@@ -1,4 +1,4 @@
-//! A git repository for the views' tests: one per test process (`git::init`
+//! A git repository for unit tests: one per test process (`git::init`
 //! opens one), shared by the tests, each using its own branch names. Commits
 //! are written with git's plumbing and a private index each, so tests run in
 //! parallel.
@@ -147,13 +147,6 @@ pub fn write_ref(full: &str, oid: &str) {
 /// The repository's git directory.
 pub fn git_dir() -> PathBuf {
     repo().join(".git")
-}
-
-/// The views' private repository of the test repository (one per process,
-/// as `git::open_private` allows).
-pub fn private() -> &'static super::merge::Private {
-    static PRIVATE: OnceLock<super::merge::Private> = OnceLock::new();
-    PRIVATE.get_or_init(|| super::merge::Private::create(&git_dir()).unwrap())
 }
 
 /// Runs git in the test repository; its output.
