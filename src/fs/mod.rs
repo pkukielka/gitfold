@@ -53,9 +53,9 @@ use std::time::{Duration, SystemTime};
 
 use fuser::{
     AccessFlags, BsdFileFlags, Errno, FileAttr, FileHandle, Filesystem, FopenFlags, Generation,
-    INodeNo, InitFlags, KernelConfig, LockOwner, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate,
-    ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs,
-    ReplyWrite, Request, TimeOrNow, WriteFlags,
+    INodeNo, InitFlags, KernelConfig, LockOwner, OpenFlags, Owner, RenameFlags, ReplyAttr,
+    ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen,
+    ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
 use log::{error, info};
 
@@ -420,6 +420,8 @@ impl Filesystem for GitFold {
         _chgtime: Option<SystemTime>,
         _bkuptime: Option<SystemTime>,
         _flags: Option<BsdFileFlags>,
+        // Only set with `FUSE_HANDLE_KILLPRIV_V2`, which `init` doesn't ask for.
+        _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
         self.core.admit(ino.0, reply, move |fs, reply| {
@@ -441,6 +443,7 @@ impl Filesystem for GitFold {
         _mode: u32,
         _umask: u32,
         _rdev: u32,
+        _owner: Owner,
         reply: ReplyEntry,
     ) {
         // Read-only outside workspaces; special files aren't supported inside.
@@ -454,6 +457,8 @@ impl Filesystem for GitFold {
         name: &OsStr,
         mode: u32,
         umask: u32,
+        // Files belong to the mount's owner, whoever creates them.
+        _owner: Owner,
         reply: ReplyEntry,
     ) {
         let name = name.to_owned();
@@ -482,6 +487,7 @@ impl Filesystem for GitFold {
         parent: INodeNo,
         link_name: &OsStr,
         target: &Path,
+        _owner: Owner,
         reply: ReplyEntry,
     ) {
         let link_name = link_name.to_owned();
@@ -499,6 +505,8 @@ impl Filesystem for GitFold {
         newparent: INodeNo,
         newname: &OsStr,
         flags: RenameFlags,
+        // Only with `RENAME_WHITEOUT`, which `rename_now` refuses.
+        _owner: Option<Owner>,
         reply: ReplyEmpty,
     ) {
         let name = name.to_owned();
@@ -520,7 +528,14 @@ impl Filesystem for GitFold {
         reply.error(self.writable(newparent).err().unwrap_or(Errno::EPERM));
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+    fn open(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        flags: OpenFlags,
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
         self.core.admit(ino.0, reply, move |fs, reply| {
             fs.open_now(ino, flags, reply)
         });
@@ -534,6 +549,8 @@ impl Filesystem for GitFold {
         mode: u32,
         umask: u32,
         _flags: i32,
+        _kill_suid_gid: bool,
+        _owner: Owner,
         reply: ReplyCreate,
     ) {
         let name = name.to_owned();
@@ -773,7 +790,9 @@ impl Core {
     ) -> Option<ReplyEmpty> {
         bump(&self.counters.rename);
         let result = (|| {
-            if flags.contains(RenameFlags::RENAME_EXCHANGE) {
+            // Only `RENAME_NOREPLACE` is supported: not exchanges, nor
+            // whiteouts (which a plain rename would claim to have made).
+            if flags.bits() & !RenameFlags::RENAME_NOREPLACE.bits() != 0 {
                 return Err(Errno::EINVAL);
             }
             let (slot, ws, local) = self.writable(parent)?;

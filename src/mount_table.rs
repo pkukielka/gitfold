@@ -107,9 +107,11 @@ fn unescape(s: &[u8]) -> Vec<u8> {
 }
 
 /// The source a mount of `common_dir` shows in the mount table (`FSName`): the
-/// path, with `%`, `,` (mount options are comma-separated), `\` (fusermount
-/// strips it) and non-ASCII bytes percent-escaped, so it reads back exactly.
-/// `gitfold unmount` reads it back to wait for the daemon.
+/// path, with `%`, `,`, `\` and non-ASCII bytes percent-escaped, so it reads
+/// back exactly from the mount table, whatever escaping fuser and the kernel
+/// apply on the way (fuser 0.18 passed `,` and `\` on unescaped, which split
+/// the options or was stripped). `gitfold unmount` reads it back to wait for
+/// the daemon.
 pub fn fs_name(common_dir: &Path) -> String {
     let mut name = String::new();
     for &b in common_dir.as_os_str().as_bytes() {
