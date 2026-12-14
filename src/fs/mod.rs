@@ -35,6 +35,7 @@ mod offsets;
 mod opens;
 mod park;
 mod removal;
+mod shared;
 mod snapshots;
 mod stats;
 mod view;
@@ -114,6 +115,9 @@ pub struct Options {
     /// Record the files read in workspaces, unless a branch says otherwise
     /// (`workspace::reads`).
     pub track_reads: bool,
+    /// Give workspace files unchanged from their base the inode of their
+    /// content and path (`shared`); turns opens on whatever `no_open` says.
+    pub share_inodes: bool,
 }
 
 /// The file system the kernel talks to: its state lives in `Core`, shared,
@@ -145,6 +149,9 @@ impl GitFold {
 
 pub struct Core {
     no_open: bool,
+    /// See `shared`.
+    share_inodes: bool,
+    shared: shared::Shared,
     stat: StatInfo,
     store: Arc<Store>,
     snapshots: Arc<Snapshots>,
@@ -190,6 +197,7 @@ impl Core {
             opts.prewarm,
             opts.prewarm_threads,
             opts.track_reads,
+            opts.share_inodes,
         ));
         let views = Arc::new(Views::new(
             common_dir.clone(),
@@ -200,7 +208,9 @@ impl Core {
         // Commit steps seen in workspaces, checked for conflicts to tell.
         workspaces.set_commits(views::notices(Arc::downgrade(&views)));
         Core {
-            no_open: opts.no_open,
+            no_open: opts.no_open && !opts.share_inodes,
+            share_inodes: opts.share_inodes,
+            shared: shared::Shared::default(),
             stat,
             store,
             views,
@@ -288,6 +298,14 @@ impl Core {
     /// As `serving`, for a read (`ViewDir::reading`).
     fn reading(&self, ino: u64) -> Result<Option<Serving>, Errno> {
         self.view_of(ino).map(|v| v.reading()).transpose()
+    }
+
+    /// Answers a write-ish request of `req` on shared inode `ino`: ESTALE, so
+    /// the kernel retries it on the private inode its lookup gets (`shared`).
+    fn stale(&self, req: &Request, ino: INodeNo) -> Errno {
+        bump(&self.counters.stale);
+        self.shared.stale(req.pid(), ino.0);
+        Errno::ESTALE
     }
 
     /// The workspace and local id of a workspace entry inode (see `ws_node_ino`).
@@ -392,10 +410,10 @@ impl Filesystem for GitFold {
         self.counters.log(self.store.stats());
     }
 
-    fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let name = name.to_owned();
+    fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let (name, pid) = (name.to_owned(), req.pid());
         self.core.admit(parent.0, reply, move |fs, reply| {
-            fs.lookup_or_open(parent, &name, reply)
+            fs.lookup_or_open(parent, &name, pid, reply)
         });
     }
 
@@ -406,7 +424,7 @@ impl Filesystem for GitFold {
 
     fn setattr(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         mode: Option<u32>,
         uid: Option<u32>,
@@ -424,6 +442,16 @@ impl Filesystem for GitFold {
         _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
+        if let Some(inode::Ino::Shared) = inode::decode(ino.0) {
+            bump(&self.counters.setattr);
+            let owner =
+                uid.is_none_or(|u| u == self.stat.uid) && gid.is_none_or(|g| g == self.stat.gid);
+            if owner && mode.is_none() && size.is_none() && atime.is_none() && mtime.is_none() {
+                // Changes nothing (`chown` to the owner): no demotion.
+                return reply_attr(self.attr(ino.0), reply);
+            }
+            return reply.error(self.stale(req, ino));
+        }
         self.core.admit(ino.0, reply, move |fs, reply| {
             fs.setattr_now(ino, mode, uid, gid, size, atime, mtime, reply)
         });
@@ -530,12 +558,17 @@ impl Filesystem for GitFold {
 
     fn open(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         flags: OpenFlags,
         _kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
+        if let Some(inode::Ino::Shared) = inode::decode(ino.0)
+            && (flags.0 & libc::O_ACCMODE != libc::O_RDONLY || flags.0 & libc::O_TRUNC != 0)
+        {
+            return reply.error(self.stale(req, ino));
+        }
         self.core.admit(ino.0, reply, move |fs, reply| {
             fs.open_now(ino, flags, reply)
         });
@@ -681,7 +714,13 @@ impl Filesystem for GitFold {
     }
 
     fn statfs(&self, _req: &Request, ino: INodeNo, reply: ReplyStatfs) {
-        match self.writable(ino).and_then(|(_, ws, _)| ws.statfs()) {
+        let st = match inode::decode(ino.0) {
+            // In no one workspace, but on the file system all their upper
+            // files are (the repository's).
+            Some(inode::Ino::Shared) => workspace::statvfs(self.workspaces.common_dir()),
+            _ => self.writable(ino).and_then(|(_, ws, _)| ws.statfs()),
+        };
+        match st {
             Ok(st) => reply.statfs(
                 st.f_blocks,
                 st.f_bfree,
@@ -954,17 +993,18 @@ impl Core {
         self: &Arc<Self>,
         parent: INodeNo,
         name: &OsStr,
+        pid: u32,
         reply: ReplyEntry,
     ) -> Option<ReplyEntry> {
         bump(&self.counters.lookup);
-        let reply = self.lookup_now(parent, name, reply, false)?;
+        let reply = self.lookup_now(parent, name, pid, reply, false)?;
         if park::parks() {
             return Some(reply);
         }
         // One open per name: a namespace's inode stands for its path.
         let key = format!("{}/{}", parent.0, name.to_string_lossy());
         let (core, name) = (Arc::clone(self), name.to_owned());
-        let open = move || core.lookup_opening(parent, &name, reply);
+        let open = move || core.lookup_opening(parent, &name, pid, reply);
         self.opens.run(key, Box::new(open));
         None
     }
@@ -972,20 +1012,21 @@ impl Core {
     /// `lookup_now` on an open thread: nothing opens once unmounting started.
     /// One opening meanwhile writes nothing once its loads are done (and its
     /// fetches: unmounting doesn't wait for those; see `Workspaces::request`).
-    fn lookup_opening(&self, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+    fn lookup_opening(&self, parent: INodeNo, name: &OsStr, pid: u32, reply: ReplyEntry) {
         if self.unmounting.load(Ordering::SeqCst) {
             return reply.error(Errno::EIO);
         }
-        self.lookup_now(parent, name, reply, true);
+        self.lookup_now(parent, name, pid, reply, true);
     }
 
-    /// Answers the lookup; without `open`, returns its reply where it would
-    /// open something (`WOULD_OPEN`), or it stopped to park
+    /// Answers the lookup by task `pid`; without `open`, returns its reply
+    /// where it would open something (`WOULD_OPEN`), or it stopped to park
     /// (`park::parks`); with `open`, always None.
     fn lookup_now(
         &self,
         parent: INodeNo,
         name: &OsStr,
+        pid: u32,
         reply: ReplyEntry,
         open: bool,
     ) -> Option<ReplyEntry> {
@@ -1001,7 +1042,7 @@ impl Core {
                 std::thread::park();
             }
         }
-        let result = self.lookup_attr(parent, name.as_bytes(), open);
+        let result = self.lookup_attr(parent, name.as_bytes(), open, pid);
         // Only `resolve` says so: in the root and namespace directories (an
         // EAGAIN elsewhere is an error).
         if (names_dir && !open && result == Err(WOULD_OPEN)) || park::parks() {

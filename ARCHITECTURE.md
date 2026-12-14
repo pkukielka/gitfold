@@ -130,6 +130,7 @@ Then, per request (`fs/workspace/`):
 | `src/fs/workspace/rebase.rs` | moving the base to the branch tip invisibly; dropping upper files identical to the base; the branch's own commit steps, for the conflict notices |
 | `src/fs/workspace/times.rs` | timestamps of files dropped from upper (committed, or restored unchanged); only the mount uses them |
 | `src/fs/workspace/reads.rs` | read tracking: recording the files read in a workspace, for `gitfold overlaps` |
+| `src/fs/shared.rs` | shared workspace inodes (the default; `--no-share-inodes`): the inode ↔ file table, demotions pending a retried lookup |
 | `src/fs/views/` | `@committed/<branch>` and `@live/<branch>`: which branches a view merges (`members`), the merge by `git merge-tree` in a private repository (`merge`), workspaces as trees for `@live` (`live`, `lives`), the merged tree as files and its summary (`shown`), serving it (`serve`), and keeping it current or resting (`watch`); the conflict notices, on a workspace's new commits (`notices`) |
 | `src/fs/names.rs` | telling the kernel when names in the root or a namespace changed |
 | `src/fs/content.rs` | per-inode content cache and idle trimmer |
@@ -399,8 +400,8 @@ decision that creates them.
   snapshot slots must stay below bit 62 (debug-asserted at < 2^29), workspace
   slots below bit 62 too (debug-asserted at < 2^18); workspace local ids use 44 bits, with
   0 for the directory itself and all ones reserved for `.git`.
-- **There are no file handles.** `open` and `opendir` return `ENOSYS` (`open`
-  replies with a dummy handle 0 under `--kernel-open`), so reads
+- **There are no file handles.** `opendir` returns `ENOSYS`, and `open` a
+  dummy handle 0 (`ENOSYS` with `--no-share-inodes`), so reads
   and writes are addressed by inode, and all state is keyed by inode.
 - **Never hold the content-cache lock across decompression**; it serializes
   every read.
@@ -495,12 +496,15 @@ snapshot .git file:      (slot + 1) << 32 | u32::MAX
 workspace or namespace:  1<<62 | ws_slot << 44 | 0        (the directory itself)
 workspace entry:         1<<62 | ws_slot << 44 | local
 workspace .git file:     1<<62 | ws_slot << 44 | (2^44 - 1)
+shared workspace file:   1<<63 | 1<<61 | hash(blob id, path)   (not with --no-share-inodes)
 ```
 
 Bit 63 marks snapshot files and bit 62 workspace-registry inodes; snapshot
-directory inodes have neither. Workspace inodes need a small node table, covered
-in [workspaces](#writable-workspaces-copy-on-write-inside-gitfold); everything
-below is about snapshots.
+directory inodes have neither; bit 63 with bit 61 marks shared workspace
+files. Workspace inodes need a small node table, covered
+in [workspaces](#writable-workspaces-copy-on-write-inside-gitfold), and shared
+ones are covered in [shared inodes](#shared-workspace-inodes-swapped-on-estale);
+everything below is about snapshots.
 
 **Why:**
 
@@ -704,14 +708,14 @@ Example: deleting `src/a.c` appends a whiteout for it; `mkdir src` after
   normally the tip; when it lags (the branch moved while unmounted, or git isn't
   idle yet), the next rebase catches up and the index already matches.
 - *Path-derived inodes:* a write must keep the inode the kernel already holds,
-  so workspace files can't use the shared content-based file inodes. A per-mount
+  so workspace files can't use the snapshots' file inodes (unchanged ones
+  share inodes of their own until first changed: see
+  [shared inodes](#shared-workspace-inodes-swapped-on-estale)). A per-mount
   counter would change on every remount and invalidate git's index (every file
   re-hashed: 4.4 GB on Chromium); a path hash is stable, so the index written at
   creation keeps matching.
-- *Writes go through the daemon*, keeping `FUSE_NO_OPEN_SUPPORT` for the whole
-  mount. FUSE passthrough would give changed files native speed, but it works
-  only through `open`, and enabling opens for the mount made warm snapshot reads
-  ~4x slower (spark `rg` 42 to 177 ms).
+- *Writes go through the daemon.* FUSE passthrough would give changed files
+  native speed, but it needs `CAP_SYS_ADMIN`.
 - *A workspace's requests never wait on a request thread*
   (`fs::park`; a view's likewise, see Views). A request that would wait is
   parked: queued on the workspace with its reply and run, in order, by a
@@ -773,6 +777,78 @@ prewarms in 1.34 s (vs 0.64 s for a snapshot: lookups go through the merged
 view and allocate nodes); GNU `find` 0.34 s, warm `rg` 0.41 s and `git status`
 1.19 s, all on par with a snapshot. Its node table costs ~67 MB of heap once
 prewarmed (~120 bytes per entry), against ~2-11 MB per additional snapshot.
+
+### Shared workspace inodes: swapped on ESTALE
+
+**What:** unless mounted with `--no-share-inodes`, a workspace file unchanged
+from its base (lower, not stamped by a rebase, never demoted, no node) has
+the inode of its content and path: `1<<63 | 1<<61 | FNV(blob id, path)`, the
+same in every workspace and after a remount (`fs/shared.rs`). Its attributes
+are the same everywhere (stored size and mode, the constant times, nlink 1);
+it has no node, and `forget` ignores it. Lookup, readdirplus and plain
+readdir agree on shared or private (`Workspace::shareable`). Non-executable
+regular files only; an inode collision keeps the second file private. A new
+workspace's index records the shared inodes.
+
+- *The path is in the hash:* with content alone, identical files at two
+  paths (empty `__init__.py`s) were one file: `mv a b` did nothing (the
+  kernel's rename of an inode onto itself), `cp a b` refused.
+- *No executables:* the kernel denies writes to an inode being executed, so
+  running a shared binary in one workspace would make an open for writing in
+  another fail with `ETXTBSY`, before any request reaches the daemon.
+
+A write-ish request on a shared inode (an open for writing, `setattr` other
+than a no-op `chown`) is answered `ESTALE`, recording the task's pid. The
+kernel retries path-based calls once with `LOOKUP_REVAL` (`retry_estale`:
+open, truncate, chmod, chown, utimensat ...), in the same task; that task's
+lookup of a name with that inode demotes the path for the rest of the mount
+(`Workspace::demoted`) and gets its private inode, where the request proceeds
+as without sharing (copy-up on write). After a demotion the kernel is told
+to drop the name's entry (from another thread: it takes the directory's
+lock), so a readdirplus read as shared before the demotion but delivered
+after can't put the shared inode back. Writes, `fsync` and `link` on a
+shared inode get `EROFS`, `Ok` and `EPERM` as before.
+
+Kernel opens are on for the whole mount (`FUSE_NO_OPEN_SUPPORT` off: without
+opens, a write reaches the inode as WRITE, which has no retry), with
+`FOPEN_KEEP_CACHE` on every reply (else each open drops the shared page
+cache). `--no-share-inodes` turns them off with the sharing; the hidden
+`--kernel-open` then turns them back on, for benchmarks.
+
+**Why:** path-derived inodes give N workspaces of one commit N page-cache
+copies; ten Chromium workspaces scanned at once thrash the cache (warm `rg`
+22-32 s against 2.7-3.0 s for ten snapshots).
+
+Measured on Chromium (10 workspaces of HEAD~1..10, `rg -j12` in all at
+once): cold 11.8 s and warm 5.9-7.6 s, against 32 s and 33 s without
+sharing (page cache +7.4 GB instead of +16.7 GB, the rest evicted), and
+10.6 s / 5.9-7.4 s for 10 snapshots with kernel opens. The price is the
+opens: one workspace's warm `rg` 1.01-1.06 s against 0.42-0.51 s without
+(3 at once 2.36 s against 0.81-0.85 s); `git status` is unaffected (it
+doesn't open unchanged files).
+
+*On by default* because gitfold exists to run many workspaces at once, where
+the page-cache copies cost far more than the opens. The opens' cost is
+mostly the kernel's per request (an open and a release per file: ~1 µs of the
+daemon's user time and ~9 µs of its system time per pair at 6 request
+threads, more with more threads), not gitfold's handler. FUSE-over-io_uring
+cut it, but was removed; a mount for one workspace can use `--no-share-inodes`.
+
+**Accepted deviations:** `fchmod`, `fchown` (to another group) or
+`futimens` through a read-only descriptor of a shared file get `ESTALE` (an fd-based call
+is not retried); so does reopening one for writing through `/proc/self/fd`;
+a reader that opened a file before it was demoted keeps reading the shared
+content, and an inotify watch on the file itself (not its directory) sees
+no change; the same file at the same path in two workspaces is one file to
+tools comparing inodes (`cp ws1/f ws2/f` refuses: "the same file"), and to
+`flock` and `fcntl` locks; a workspace created with the other setting of the
+flag rehashes its unchanged files once in `git status` (its index has the
+other inodes), and a demoted path, shared again after a remount, once more;
+a statfs of a shared file answers for the repository's file system; a renamed shared file
+keeps showing the shared inode's attributes until the kernel drops the
+entry. Base moves need no invalidation: the move's first step copies up an
+untouched file the new base changes with its old content, so the shared
+inode the kernel holds still shows what the path shows.
 
 ### Workspaces follow their branch: invisible rebases
 
@@ -866,8 +942,10 @@ it likes, and gitfold avoids every request it can:
   entry TTL in snapshots and workspaces, so the kernel remembers the absence
   (in the root and namespace directories only for dot names: other names
   can appear later);
-- no open/release: `open` replies `ENOSYS` once and the kernel stops sending it
-  (`FUSE_NO_OPEN_SUPPORT`);
+- with `--no-share-inodes`, no open/release: `open` replies `ENOSYS` once and
+  the kernel stops sending it (`FUSE_NO_OPEN_SUPPORT`); shared inodes need
+  them (see [shared inodes](#shared-workspace-inodes-swapped-on-estale)),
+  answered with `FOPEN_KEEP_CACHE`;
 - no opendir/releasedir (`FUSE_NO_OPENDIR_SUPPORT`); listings stay cached;
 - readdirplus;
 - `flush` and `access` reply `ENOSYS` so the kernel stops sending them; the
@@ -879,7 +957,7 @@ it likes, and gitfold avoids every request it can:
 
 - With opens, the kernel sent an open and a release per file even when the
   content was cached: warm `rg` on spark took 177 ms; without, 42 ms (native
-  35 ms).
+  35 ms). That is the price of shared workspace inodes, paid by default.
 - Without opendir, warm Chromium `find` went from 0.84 s to 0.35 s (faster than
   native 0.47 s) and `git status` from 1.60 s to 1.15 s.
 - **The root and namespace directories list names created on demand.** With
@@ -1352,9 +1430,10 @@ the command left, and its own `cd` would count twice.
     from those.
   - The kernel's cache: the daemon sees only a file's first read, so a file
     a search read first is unseen when the agent reads it. Seeing every open
-    (`--kernel-open`) costs a round trip each (~4.5 µs: seconds per
-    whole-tree search on Chromium, [bench/RESULTS.md](bench/RESULTS.md),
-    "opens"); evicting after a search costs the same on every later search;
+    costs a round trip each (~4.5 µs: seconds per whole-tree search on
+    Chromium, [bench/RESULTS.md](bench/RESULTS.md), "opens"), paid by
+    default now for shared inodes, but reads aren't recorded from them
+    (not explored); evicting after a search costs the same on every later search;
     inotify `IN_ACCESS` doesn't say who read, fanotify tells only root.
 
   The harness alone knows what it showed the model. Other harnesses get `W`

@@ -1,6 +1,7 @@
 //! What an inode is: attributes, lookups, directory listings and content,
 //! answered from the snapshot and workspace registries and the shared store.
 
+use std::cell::Cell;
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -12,8 +13,9 @@ use log::error;
 use super::Core;
 use super::content::Loaded;
 use super::offsets;
+use super::shared::{Share, ShareFn};
 use super::views::{Item, ViewDir};
-use super::workspace::{GITFILE_LOCAL, Obj, Read, TASKLINK_LOCAL, Workspace};
+use super::workspace::{Found, GITFILE_LOCAL, Obj, Read, TASKLINK_LOCAL, Workspace};
 use super::workspaces::Slot;
 use crate::git;
 use crate::inode::{self, Ino};
@@ -189,6 +191,8 @@ impl Core {
                 Ok(self.make_attr(ino, FileType::RegularFile, 0o444, size, time))
             }
             Ino::File(id) => self.file_attr(ino, id, false),
+            // As a workspace's unchanged lower file (`obj_attr`).
+            Ino::Shared => self.file_attr(ino, self.shared_file(ino)?, true),
             Ino::Ws { slot, local } => match self.ws_node(slot, local)? {
                 WsNode::Namespace(_) => {
                     Ok(self.make_attr(ino, FileType::Directory, 0o555, 0, self.names_mtime()))
@@ -243,23 +247,40 @@ impl Core {
 
     /// Attributes of `name` in directory `parent`. Without `open`,
     /// `WOULD_OPEN` where the name would be opened (`Workspaces::resolve`).
+    /// `pid`: the task asking (see `fs::shared`).
     pub(super) fn lookup_attr(
         &self,
         parent: INodeNo,
         name: &[u8],
         open: bool,
+        pid: u32,
     ) -> Result<FileAttr, Errno> {
         if let Ino::Ws { slot, local } = decode(parent.0)?
             && let WsNode::Entry(ws, _) = self.ws_node(slot, local)?
             && !(local == 0 && (name == b".git" || ws.task_name() == Some(name)))
         {
+            let demoted = Cell::new(false);
+            let share = |file_id, dir: &[u8]| {
+                let share = self.shared.lookup(&self.store, pid, file_id, dir, name);
+                demoted.set(matches!(share, Share::Demote));
+                share
+            };
+            let share: Option<ShareFn> = self.share_inodes.then_some(&share);
             // The lookup already resolved the entry; `attr` would do it again.
-            let (child, obj) = ws.lookup(&self.store, local, name)?;
-            let attr = self.obj_attr(inode::ws(slot, child), &obj);
-            if attr.is_err() {
-                ws.forget(child, 1); // the kernel gets no reference
+            let found = ws.lookup(&self.store, local, name, share);
+            if demoted.get() {
+                self.after_demotion(parent.0, name);
             }
-            return attr;
+            return match found? {
+                (Found::Shared(ino), obj) => self.obj_attr(ino, &obj),
+                (Found::Node(child), obj) => {
+                    let attr = self.obj_attr(inode::ws(slot, child), &obj);
+                    if attr.is_err() {
+                        ws.forget(child, 1); // the kernel gets no reference
+                    }
+                    attr
+                }
+            };
         }
         if let Ino::View { slot, local } = decode(parent.0)? {
             // Counts the kernel's reference, as for workspaces.
@@ -440,6 +461,18 @@ impl Core {
                 }
             }
             for (off, name, entry) in offsets::after(entries, offset) {
+                let obj = page.obj(name, entry)?;
+                // A shared inode, as a lookup would give (`fs::shared`): no node.
+                let shared = (self.share_inodes)
+                    .then(|| page.shareable(name, &obj))
+                    .flatten()
+                    .and_then(|file_id| self.shared.ino(&self.store, file_id, page.dir(), name));
+                if let Some(ino) = shared {
+                    if emit(*off, ino, name, self.obj_attr(ino, &obj)?) {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 // Readdirplus entries count as kernel references, so the node is
                 // claimed (and given back if the entry doesn't fit); plain readdir
                 // only needs an id.
@@ -449,9 +482,8 @@ impl Core {
                     page.peek(name)
                 };
                 let ino = inode::ws(slot, child);
-                let full = page
-                    .obj(name, entry)
-                    .and_then(|obj| self.obj_attr(ino, &obj))
+                let full = self
+                    .obj_attr(ino, &obj)
                     .map(|attr| emit(*off, ino, name, attr));
                 if !matches!(full, Ok(false)) {
                     if plus {
@@ -494,6 +526,28 @@ impl Core {
         Ok(())
     }
 
+    /// After `name` in directory `parent` was demoted (`fs::shared`), has the
+    /// kernel drop its entry, from another thread: a readdirplus of `parent`
+    /// in flight may have read it as shared before, and would then install
+    /// the shared inode over the private one, for a year. The invalidation
+    /// takes `parent`'s lock exclusively, so it runs after any such listing
+    /// (the kernel holds that lock shared across one) and drops what it put
+    /// there; the next lookup gets the private inode.
+    fn after_demotion(&self, parent: u64, name: &[u8]) {
+        let (names, name) = (self.names.clone(), name.to_vec());
+        let spawned = std::thread::Builder::new()
+            .name("demote".into())
+            .spawn(move || names.entry(parent, &name));
+        if let Err(e) = spawned {
+            error!("invalidating a demoted entry: {e}");
+        }
+    }
+
+    /// The file shared inode `ino` stands for.
+    pub(super) fn shared_file(&self, ino: u64) -> Result<u32, Errno> {
+        self.shared.file(ino).ok_or(Errno::ENOENT)
+    }
+
     pub(super) fn file(&self, file_id: u32) -> Result<FileRec, Errno> {
         self.store.file(file_id).ok_or(Errno::ENOENT)
     }
@@ -509,6 +563,10 @@ impl Core {
         let cached = |key: u64, file_id: u32| Ok(Content::Blob(key, file_id));
         match decode(ino.0)? {
             Ino::File(id) => cached(ino.0, id),
+            Ino::Shared => {
+                let id = self.shared_file(ino.0)?;
+                cached(inode::file(id), id)
+            }
             Ino::GitFile { slot } => Ok(Content::Whole(self.snapshots.get(slot)?.gitfile.clone())),
             Ino::Ws { slot, local } => match self.ws_node(slot, local)? {
                 WsNode::GitFile(ws) => Ok(Content::Whole(ws.gitfile.clone())),

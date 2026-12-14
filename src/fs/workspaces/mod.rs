@@ -29,6 +29,7 @@ use fuser::Errno;
 use log::{error, info, warn};
 use parking_lot::{Mutex, RwLock};
 
+use super::shared;
 use super::snapshots::Snapshots;
 use super::snapshots::load_failed;
 use super::views::{Kind, Step, Views};
@@ -76,6 +77,9 @@ pub struct Workspaces {
     prewarm_threads: usize,
     /// Whether workspaces record reads unless their branch says (`reads`).
     track_reads: bool,
+    /// Workspace files unchanged from their base have shared inodes
+    /// (`fs::shared`): a new index records those.
+    share_inodes: bool,
     /// Indexed by slot; (full path below the mount root, entry).
     list: RwLock<Vec<(String, Registered)>>,
     by_path: Mutex<HashMap<String, u32>>,
@@ -107,6 +111,7 @@ impl Workspaces {
         prewarm: Prewarm,
         prewarm_threads: usize,
         track_reads: bool,
+        share_inodes: bool,
     ) -> Self {
         Workspaces {
             common_dir,
@@ -115,6 +120,7 @@ impl Workspaces {
             prewarm,
             prewarm_threads,
             track_reads,
+            share_inodes,
             list: RwLock::new(Vec::new()),
             by_path: Mutex::new(HashMap::new()),
             creating: Mutex::new(()),
@@ -609,9 +615,13 @@ impl Workspaces {
             let tree = tip.and_then(|c| store.load_tree_local(c.tree).ok());
             let dirs = store.dir_table(tree.unwrap_or(base_tree));
             let mut writer = IndexWriter::new(self.stat, 1 << 20);
-            // Workspace inodes come from the path, so the index can be written up front.
-            store.write_index(&dirs, &mut writer, |path, _, _| {
-                inode::path_local(path) as u32
+            // Workspace inodes come from the path (and with shared inodes the
+            // content), so the index can be written up front.
+            store.write_index(&dirs, &mut writer, |path, _, e| {
+                let shared = (self.share_inodes && !e.is_dir())
+                    .then(|| shared::ino_of(&store.file(e.id)?, b"", path))
+                    .flatten();
+                shared.unwrap_or_else(|| inode::path_local(path)) as u32
             });
             crate::fsutil::write_atomic(index, &writer.finish())
         })

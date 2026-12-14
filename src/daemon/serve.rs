@@ -34,6 +34,7 @@ pub struct Options {
     pub prewarm_threads: Option<usize>,
     pub prewarm_walks: u64,
     pub track_reads: bool,
+    pub share_inodes: bool,
     /// The flags it was given, to record once mounted for mounting it again
     /// the same way (`cli::mount::mount_again`); none if `gitfold mount`
     /// started it, which records them itself.
@@ -51,6 +52,7 @@ pub fn run(options: Options) -> Result<()> {
         prewarm_threads,
         prewarm_walks,
         track_reads,
+        share_inodes,
         flags,
     } = options;
     // Children (git, prewarm walkers) are waited for: an ignored SIGCHLD
@@ -96,6 +98,7 @@ pub fn run(options: Options) -> Result<()> {
             prewarm,
             prewarm_threads: prewarm_threads.unwrap_or(prewarm::THREADS.min(cpus / 2).max(1)),
             track_reads,
+            share_inodes,
         },
         names.clone(),
     );
