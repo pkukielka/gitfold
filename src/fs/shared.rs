@@ -1,19 +1,21 @@
-//! Shared workspace file inodes (`gitfold mount --share-inodes`).
+//! Shared workspace file inodes (the default; off with `gitfold mount
+//! --no-share-inodes`).
 //!
 //! A workspace file unchanged from its base (lower, not stamped by a rebase,
 //! never demoted) is served with the inode of its content and path
 //! (`inode::shared`), the same in every workspace, so N workspaces of one
 //! commit hold one page-cache copy instead of N. The path is part of it so
 //! that identical files at two paths stay two files (`mv a b` and `cp a b`
-//! refuse or do nothing on one file). The first write-ish request on such an
-//! inode (an open for writing or truncation, a setattr) is answered `ESTALE`,
-//! and the request's task is recorded here (`stale`); the kernel then walks
-//! the path again with `LOOKUP_REVAL`, in the same task, and that task's
-//! lookup of the name (`lookup`) gives the path its private, path-derived
-//! inode for the rest of the mount (`Workspace::demoted`), where the request
-//! proceeds as without sharing. Needs kernel opens (writes would reach the
-//! inode without one) with `FOPEN_KEEP_CACHE` (else every open drops the
-//! shared page cache).
+//! refuse or do nothing on one file). The first modifying request on such an
+//! inode is answered `ESTALE`: an open for writing or truncation, a setattr,
+//! or an unlink or rename of its name (the kernel would drop the inode's link
+//! count, in every workspace). The request's task is recorded here (`stale`);
+//! the kernel then walks the path again with `LOOKUP_REVAL`, in the same
+//! task, and that task's lookup of the name (`lookup`) gives the path its
+//! private, path-derived inode for the rest of the mount
+//! (`Workspace::demoted`), where the request proceeds as without sharing.
+//! Needs kernel opens (writes would reach the inode without one) with
+//! `FOPEN_KEEP_CACHE` (else every open drops the shared page cache).
 //!
 //! Only non-executable regular files are shared: a symlink has no page cache
 //! worth sharing, and an executable one run in one workspace would make an
@@ -42,7 +44,7 @@ const PENDING: Duration = Duration::from_secs(60);
 /// Whether a lookup gives a file its shared inode.
 pub enum Share {
     Shared(u64),
-    /// The task retrying a write-ish request on its shared inode: private from
+    /// The task retrying a modifying request on its shared inode: private from
     /// now on.
     Demote,
     Private,
@@ -61,10 +63,14 @@ pub fn ino_of(rec: &FileRec, dir: &[u8], name: &[u8]) -> Option<u64> {
 #[derive(Default)]
 pub struct Shared {
     /// File id of each shared inode handed out; a second file whose inode
-    /// collides stays private.
+    /// collides stays private. Never pruned (the kernel's references to
+    /// shared inodes aren't counted): an entry per file and path workspaces
+    /// looked up, some tens of bytes each.
     files: RwLock<HashMap<u64, u32>>,
-    /// Task id -> (shared inode answered ESTALE, when).
-    pending: Mutex<HashMap<u32, (u64, Instant)>>,
+    /// (task id, shared inode answered ESTALE) -> when. Keyed by both, as a
+    /// rename has two, and tasks outside the daemon's pid namespace all come
+    /// as pid 0.
+    pending: Mutex<HashMap<(u32, u64), Instant>>,
     /// Whether `pending` may hold anything: lookups skip its lock otherwise.
     any_pending: AtomicBool,
 }
@@ -91,9 +97,9 @@ impl Shared {
     pub fn stale(&self, pid: u32, ino: u64) {
         let mut pending = self.pending.lock();
         let now = Instant::now();
-        pending.retain(|_, (_, at)| now.duration_since(*at) < PENDING);
-        pending.insert(pid, (ino, now));
-        self.any_pending.store(true, Ordering::SeqCst);
+        pending.retain(|_, at| now - *at < PENDING);
+        pending.insert((pid, ino), now);
+        self.any_pending.store(true, Ordering::Release);
     }
 
     /// For task `pid`'s lookup of file `file_id` at `dir/name`: its shared
@@ -103,18 +109,20 @@ impl Shared {
         let Some(ino) = self.ino(store, file_id, dir, name) else {
             return Share::Private;
         };
-        if !self.any_pending.load(Ordering::SeqCst) {
+        if !self.any_pending.load(Ordering::Acquire) {
             return Share::Shared(ino);
         }
+        // Few entries: each is taken by the retry right after it, but for
+        // fd-based requests (not retried), which expire.
         let mut pending = self.pending.lock();
         let now = Instant::now();
-        pending.retain(|_, (_, at)| now.duration_since(*at) < PENDING);
-        let demote = pending.get(&pid).is_some_and(|&(p, _)| p == ino);
-        if demote {
-            pending.remove(&pid);
+        let demote = pending
+            .remove(&(pid, ino))
+            .is_some_and(|at| now - at < PENDING);
+        pending.retain(|_, at| now - *at < PENDING);
+        if pending.is_empty() {
+            self.any_pending.store(false, Ordering::Release);
         }
-        self.any_pending
-            .store(!pending.is_empty(), Ordering::SeqCst);
         if demote {
             Share::Demote
         } else {

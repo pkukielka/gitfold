@@ -1150,3 +1150,38 @@ N = 10, `rg`:
   0.9M; dentries stay per path). Warm 0.8-1.1 s everywhere; native 0.62-0.81 s (its
   dentries and inodes can't be dropped without root).
 - Creating a native worktree took 17.4-18.5 s.
+
+## 2026-12-14, shared workspace inodes (the default)
+
+Workspaces sharing the inodes of unchanged files (`--no-share-inodes` to turn off), over
+`/dev/fuse`, measured on the first version (on fuser 0.18, before review fixes; neither
+changes the requests these scans make). Setup as in the entry above (Chromium, 62 GB, 24 CPUs, `--prewarm none`, `rg -j12
+-l`). Daemon memory: its anonymous RSS after the cold `rg`.
+
+N = 10 workspaces of `HEAD~1..10`, all at once, three mounts (`/dev/fuse` rows above for
+comparison):
+
+| | cold `rg` | warm `rg` | page cache | daemon | cold `find`, slab |
+|---|---|---|---|---|---|
+| shared (3 runs) | 11.5-12.0 | 5.1-8.0 | +6.7-7.4 GB | 392-683 MB | 4.5-4.6 s, +1.6-2.1 GB |
+| `--no-share-inodes` | 32.2-32.5 | 32.6-33.4 | +16.7 GB | 699 MB | 4.8-4.9 s, +5.9 GB |
+| snapshots, `--kernel-open` | 10.6-10.7 | 5.9-7.4 | +6.9 GB | 401 MB | 4.1 s, +1.9 GB |
+| native worktrees | 14.3-14.4 | 12.6-13.2 | +24.9 GB | | |
+
+One workspace of `HEAD~1`, two runs each (ms; daemon CPU, user and system, in parentheses):
+
+| | cold `rg` | warm `rg` | 3 warm `rg` at once | cold / warm `git status` |
+|---|---|---|---|---|
+| shared | 3260-3285 | 1008-1056 (5.3-5.7 s) | 2355-2359 | 3163-3272 / 810-849 |
+| `--no-share-inodes` | 3271-3299 | 429-511 (0.1-0.6 s) | 809-846 | 3473-3492 / 798-846 |
+| `--no-share-inodes --kernel-open` | 3862-3883 | 1074-1130 (5.8-6.3 s) | 2560-2687 | 3492-3575 / 809-849 |
+
+- Ten workspaces now fit in the page cache once, like snapshots: warm scans 4-6 times
+  faster than without sharing and about twice as fast as native worktrees.
+- The price is the kernel's opens: an open and a release per file read, about 510k per
+  `rg`, cost ~11 µs of daemon CPU per pair (5.3-5.7 s per warm `rg`, against 0.1-0.6 s
+  without opens). A profile of a toy file system on 2026-12-13 put most of such time in
+  the kernel (spinning on the connection's request queue lock), not the handler. `git status`
+  doesn't open unchanged files, so it is unaffected.
+- Rebased onto `main` (io_uring removed), one run: one workspace's warm `rg` 1.00-1.05 s,
+  ten at once 7.3-7.9 s warm.

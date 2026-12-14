@@ -73,7 +73,7 @@ use snapshots::Snapshots;
 use stats::{Counters, IoTimer, bump};
 use view::Content;
 use views::{Serving, ViewDir, Views};
-use workspace::{Obj, Workspace};
+use workspace::{Held, Obj, Workspace};
 use workspaces::WOULD_OPEN;
 pub use workspaces::Workspaces;
 
@@ -300,12 +300,36 @@ impl Core {
         self.view_of(ino).map(|v| v.reading()).transpose()
     }
 
-    /// Answers a write-ish request of `req` on shared inode `ino`: ESTALE, so
-    /// the kernel retries it on the private inode its lookup gets (`shared`).
-    fn stale(&self, req: &Request, ino: INodeNo) -> Errno {
+    /// Answers a modifying request of task `pid` on shared inode `ino`:
+    /// ESTALE, so the kernel retries it on the private inode its lookup gets
+    /// (`shared`).
+    fn stale(&self, pid: u32, ino: u64) -> Errno {
         bump(&self.counters.stale);
-        self.shared.stale(req.pid(), ino.0);
+        self.shared.stale(pid, ino);
         Errno::ESTALE
+    }
+
+    /// For an unlink or rename by task `pid` of `name` in workspace directory
+    /// `local`: whether the kernel holds a shared inode for the name, which it
+    /// would change in every workspace (its link count, its ctime), so the
+    /// request gets ESTALE (`stale`). One the file no longer has needs no
+    /// demotion: the retried lookup gives the private inode anyway.
+    fn stale_name(&self, pid: u32, ws: &Workspace, local: u64, name: &[u8]) -> Result<bool, Errno> {
+        if !self.share_inodes {
+            return Ok(false);
+        }
+        let ino = |file_id, dir: &[u8]| self.shared.ino(&self.store, file_id, dir, name);
+        Ok(match ws.held(&self.store, local, name, ino)? {
+            Held::Node => false,
+            Held::Shared(ino) => {
+                self.stale(pid, ino);
+                true
+            }
+            Held::WasShared => {
+                bump(&self.counters.stale);
+                true
+            }
+        })
     }
 
     /// The workspace and local id of a workspace entry inode (see `ws_node_ino`).
@@ -450,7 +474,7 @@ impl Filesystem for GitFold {
                 // Changes nothing (`chown` to the owner): no demotion.
                 return reply_attr(self.attr(ino.0), reply);
             }
-            return reply.error(self.stale(req, ino));
+            return reply.error(self.stale(req.pid(), ino.0));
         }
         self.core.admit(ino.0, reply, move |fs, reply| {
             fs.setattr_now(ino, mode, uid, gid, size, atime, mtime, reply)
@@ -495,10 +519,10 @@ impl Filesystem for GitFold {
         });
     }
 
-    fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let name = name.to_owned();
+    fn unlink(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let (name, pid) = (name.to_owned(), req.pid());
         self.core.admit(parent.0, reply, move |fs, reply| {
-            fs.unlink_now(parent, &name, reply)
+            fs.unlink_now(parent, &name, pid, reply)
         });
     }
 
@@ -527,7 +551,7 @@ impl Filesystem for GitFold {
 
     fn rename(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: INodeNo,
         name: &OsStr,
         newparent: INodeNo,
@@ -537,10 +561,9 @@ impl Filesystem for GitFold {
         _owner: Option<Owner>,
         reply: ReplyEmpty,
     ) {
-        let name = name.to_owned();
-        let newname = newname.to_owned();
+        let (name, newname, pid) = (name.to_owned(), newname.to_owned(), req.pid());
         self.core.admit(parent.0, reply, move |fs, reply| {
-            fs.rename_now(parent, &name, newparent, &newname, flags, reply)
+            fs.rename_now(parent, &name, newparent, &newname, flags, pid, reply)
         });
     }
 
@@ -567,7 +590,7 @@ impl Filesystem for GitFold {
         if let Some(inode::Ino::Shared) = inode::decode(ino.0)
             && (flags.0 & libc::O_ACCMODE != libc::O_RDONLY || flags.0 & libc::O_TRUNC != 0)
         {
-            return reply.error(self.stale(req, ino));
+            return reply.error(self.stale(req.pid(), ino.0));
         }
         self.core.admit(ino.0, reply, move |fs, reply| {
             fs.open_now(ino, flags, reply)
@@ -788,11 +811,20 @@ impl Core {
         unless_parked(reply, |reply| reply_entry(result, reply))
     }
 
-    fn unlink_now(&self, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) -> Option<ReplyEmpty> {
+    fn unlink_now(
+        &self,
+        parent: INodeNo,
+        name: &OsStr,
+        pid: u32,
+        reply: ReplyEmpty,
+    ) -> Option<ReplyEmpty> {
         bump(&self.counters.remove);
-        let result = self
-            .writable(parent)
-            .and_then(|(_, ws, local)| ws.unlink(&self.store, local, name.as_bytes()));
+        let result = self.writable(parent).and_then(|(_, ws, local)| {
+            if self.stale_name(pid, &ws, local, name.as_bytes())? {
+                return Err(Errno::ESTALE);
+            }
+            ws.unlink(&self.store, local, name.as_bytes())
+        });
         unless_parked(reply, |reply| reply_empty(result, reply))
     }
 
@@ -818,6 +850,7 @@ impl Core {
         unless_parked(reply, |reply| reply_entry(result, reply))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rename_now(
         &self,
         parent: INodeNo,
@@ -825,6 +858,7 @@ impl Core {
         newparent: INodeNo,
         newname: &OsStr,
         flags: RenameFlags,
+        pid: u32,
         reply: ReplyEmpty,
     ) -> Option<ReplyEmpty> {
         bump(&self.counters.rename);
@@ -840,6 +874,13 @@ impl Core {
                 return Err(Errno::EXDEV);
             }
             let noreplace = flags.contains(RenameFlags::RENAME_NOREPLACE);
+            // Both names at once: the kernel retries only once. A target kept
+            // (`noreplace`) isn't changed.
+            let (old, new) = (name.as_bytes(), newname.as_bytes());
+            let stale = self.stale_name(pid, &ws, local, old)?;
+            if (!noreplace && self.stale_name(pid, &ws, new_local, new)?) || stale {
+                return Err(Errno::ESTALE);
+            }
             ws.rename(
                 &self.store,
                 local,

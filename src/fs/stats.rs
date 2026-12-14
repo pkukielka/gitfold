@@ -26,7 +26,8 @@ pub struct Counters {
     /// unlink, rmdir.
     pub remove: AtomicU64,
     pub rename: AtomicU64,
-    /// Write-ish requests on shared inodes answered ESTALE (`fs::shared`).
+    /// Modifying requests answered ESTALE on shared inodes, and names in
+    /// unlinks and renames (`fs::shared`).
     pub stale: AtomicU64,
     /// Time from read requests to their replies (waits for a load on the
     /// loading threads included), and peak count of reads not yet replied to.

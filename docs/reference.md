@@ -102,7 +102,7 @@ Options:
 | `--prewarm-threads N` | 4 (or half the CPUs, if fewer) | Threads used by each prewarm walk. More only queue in the daemon. |
 | `--prewarm-walks N` | 2 | Walks running at once; walks of what is opened meanwhile wait their turn. |
 | `--track-reads` | off | Record the files Claude Code reads in workspaces, as the gitfold plugin's hook reports them (not gitfold-core's), for `gitfold overlaps`. A workspace's own setting wins (`gitfold track-reads`). |
-| `--no-share-inodes` | off (shared) | Give every workspace file an inode of its own. By default a file unchanged from its workspace's base shares one, and its page cache, with the same file at the same path in other workspaces (ten Chromium workspaces grepped at once: 6-8 s warm instead of 33 s); that has the kernel send an open and a release per file read, which this turns off too: a single warm `rg` over Chromium 0.4-0.5 s instead of 1.0-1.1 s. See [Differences from a checkout](#differences-from-a-checkout). |
+| `--no-share-inodes` | off (shared) | Give every workspace file an inode of its own. By default a file unchanged from its workspace's base shares its inode, and its page cache, with the same file at the same path in other workspaces: ten Chromium workspaces grepped at once take 5-8 s warm instead of 33 s. Sharing needs an open and a release per file read; this flag turns those off too, so a single warm `rg` over Chromium takes 0.4-0.5 s instead of 1.0-1.1 s. See [Differences from a checkout](#differences-from-a-checkout). |
 | `--threads N` | 6 (also for 0) | FUSE worker threads (uncached files of 16 KiB or more outside views decompress instead on a pool of one thread per CPU). None waits on a busy workspace or for a resting view to wake: those requests park on threads of the workspace's or view's own. |
 
 A workspace can have its own prewarm mode, kept across remounts in the branch's
@@ -814,8 +814,8 @@ repository:
   other files have an inode per path. So `cp ws1/f ws2/f` of an unchanged
   file refuses ("the same file"), and `flock`/`fcntl` locks on it hold across
   workspaces. The first change to a shared file (an open for writing, a
-  truncate, chmod or touch) gives it an inode of its own in that workspace,
-  transparently; a change through a descriptor opened read-only (`fchmod`,
+  truncate, chmod or touch, removing or renaming it) silently gives it its
+  own inode in that workspace; a change through a descriptor opened read-only (`fchmod`,
   `futimens` on an `O_RDONLY` file) fails with `ESTALE` instead, and a reader
   that opened the file before the change, or an inotify watch on the file
   itself, goes on seeing the unchanged file.
@@ -839,18 +839,17 @@ Code issues itself. Details, methodology and more repositories:
 | `rg` | 0.37 / 0.37 s | 2.87 / 0.41 s | 3.27 / 0.40 s |
 | daemon memory | | 63 MB | 124 MB |
 
-The table was measured before workspaces shared inodes, as with
-`--no-share-inodes`. With the default, every file read costs an open and a
-release round trip, in snapshots too: a repeated `rg` takes 1.0-1.1 s in a
-workspace (first 3.3 s), `find` and `git status` are unchanged (they open no
-files); in exchange, workspaces of nearby commits share page cache, as
-snapshots do: `rg` in ten Chromium workspaces at once, 11.8 s first and
-6-8 s repeated, instead of 32-33 s.
+The table predates shared inodes: it matches `--no-share-inodes`. By default
+every file read costs an open and a release, in snapshots too. A repeated
+`rg` in a workspace takes 1.0-1.1 s (the first 3.3 s); `find` and `git
+status` open no files and are unchanged. In exchange, workspaces of nearby
+commits share page cache: `rg` in ten Chromium workspaces at once takes
+11.5-12 s first and 5-8 s repeated, instead of 32-33 s.
 
 The slow first `rg` is the cost of decompressing and caching every file it
 reads; later reads come from the kernel page cache, which snapshots share for
 identical files (a second snapshot ~1 day older than one already grepped:
-0.40 s for its first `rg`).
+0.40 s for its first `rg`, with opens off).
 
 Writes, on Apache Spark (`bench/writes.sh`: a workspace vs a plain directory on
 the same ext4 disk, or for the appends the scratch clone's checkout; first /

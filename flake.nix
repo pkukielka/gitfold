@@ -7,7 +7,8 @@
       pkgs = nixpkgs.legacyPackages.${system};
     in {
       devShells.${system}.default = pkgs.mkShell {
-        packages = with pkgs; [ cargo rustc rustfmt clippy gcc fuse3 ];
+        # inotify-tools: tests/share.sh.
+        packages = with pkgs; [ cargo rustc rustfmt clippy gcc fuse3 inotify-tools ];
       };
     };
 }

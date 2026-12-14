@@ -75,7 +75,19 @@ pub fn is_virtual_local(local: u64) -> bool {
 /// The inode a lookup gives an entry: its node's local id, or a shared one.
 pub enum Found {
     Node(u64),
+    /// A node for a file demoted by this lookup (`fs::shared`).
+    Demoted(u64),
     Shared(u64),
+}
+
+/// What the kernel holds for a name (`Workspace::held`).
+pub enum Held {
+    /// Its node, a virtual inode, or nothing.
+    Node,
+    /// Shared inode.
+    Shared(u64),
+    /// A shared inode the file no longer has (no longer unchanged).
+    WasShared,
 }
 
 /// What a path is in the merged view.
@@ -144,7 +156,7 @@ pub struct Workspace {
     /// Paths of upper files written since the last check for ones identical to
     /// the base again (see `rebase`).
     touched: Mutex<HashSet<Vec<u8>>>,
-    /// Paths given their private inode after a write-ish request on their
+    /// Paths given their private inode after a modifying request on their
     /// shared one, for the rest of the mount (`fs::shared`).
     demoted: Mutex<HashSet<Vec<u8>>>,
     /// Upper files a rebase left to drop once checked identical to the new
@@ -449,21 +461,54 @@ impl Workspace {
         let dir = self.path(parent)?;
         let path = join(&dir, name);
         let obj = self.resolve_in(store, &layers, &path)?;
+        let mut demoted = false;
         if let Some(share) = share
             && let Some(file_id) = self.shareable(parent, name, || path.clone(), &obj)
         {
             match share(file_id, &dir) {
                 Share::Shared(ino) => return Ok((Found::Shared(ino), obj)),
-                Share::Demote => {
-                    self.demoted.lock().insert(path);
-                }
+                Share::Demote => demoted = self.demoted.lock().insert(path),
                 Share::Private => {}
             }
         }
-        Ok((
-            Found::Node(self.nodes.lock().claim(parent, name, &dir)),
-            obj,
-        ))
+        let local = self.nodes.lock().claim(parent, name, &dir);
+        let found = if demoted {
+            Found::Demoted(local)
+        } else {
+            Found::Node(local)
+        };
+        Ok((found, obj))
+    }
+
+    /// What the kernel holds for `name` in directory `parent`, for a request
+    /// that would unlink or replace it (`fs::shared`). Every entry the kernel
+    /// looked up has a node but shared files, so a file without one is held
+    /// shared, even if it is no longer shareable (copied up by a directory
+    /// rename or a base move since): `ino(file id, directory path)` says
+    /// which shared inode it is while it still is.
+    pub fn held(
+        &self,
+        store: &Store,
+        parent: u64,
+        name: &[u8],
+        ino: impl FnOnce(u32, &[u8]) -> Option<u64>,
+    ) -> Result<Held, Errno> {
+        // Virtual names have no node, nor a shared inode.
+        if self.is_virtual(parent, name) || self.nodes.lock().existing(parent, name).is_some() {
+            return Ok(Held::Node);
+        }
+        let layers = self.read_or_park()?;
+        let dir = self.path(parent)?;
+        let path = join(&dir, name);
+        let file = match self.resolve_in(store, &layers, &path) {
+            Ok(obj @ Obj::LowerFile { .. }) => obj,
+            Ok(Obj::Upper(meta)) if meta.is_file() => Obj::Upper(meta),
+            _ => return Ok(Held::Node), // or nothing: the request itself answers
+        };
+        Ok(self
+            .shareable(parent, name, || path, &file)
+            .and_then(|file_id| ino(file_id, &dir))
+            .map_or(Held::WasShared, Held::Shared))
     }
 
     /// The file id of `name` in `parent` (path `path()`), object `obj`, if it

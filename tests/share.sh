@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end test of shared workspace inodes (the default; `gitfold mount
 # --no-share-inodes` turns them off): files unchanged from the base have one
-# inode in every workspace, and a write-ish request moves the path in that
+# inode in every workspace, and a modifying request moves the path in that
 # workspace to its private inode.
 # usage: tests/share.sh (or with the others: tests/run.sh); sections as in
 # tests/lib.sh, each on a fresh repository (tests/fixture.sh). Shared inodes
@@ -84,6 +84,16 @@ files
 share_mount
 A=$MNT/w1 B=$MNT/w2
 cat "$A/g1" "$A/g2" "$A/g3" "$B/g1" "$B/g2" "$B/g3" >/dev/null
+# An unlink or rename on a shared inode would change it in w2 too (its link
+# count, its ctime): a watch there would see it.
+if command -v inotifywait >/dev/null; then
+    cat "$B/dup1" "$B/dup2" >/dev/null
+    inotifywait -qm -e attrib,delete_self,move_self "$B/g1" "$B/g2" "$B/g3" "$B/d/b.txt" \
+        "$B/dup1" "$B/dup2" >"$T/events" &
+    watch=$!; sleep 0.5
+else
+    echo "skip: no inotifywait (in the nix shell), so no check that w2's inodes stay untouched"
+fi
 mv "$A/g1" "$A/g1b"
 eq "renamed shared file" g1 "$(cat "$A/g1b")"
 check "gone from the old name" test ! -e "$A/g1"
@@ -101,7 +111,18 @@ eq "the other workspace keeps both" "dup dup" "$(cat "$B/dup1" "$B/dup2" | tr '\
 echo new >"$A/tmp"; mv "$A/tmp" "$A/g3"
 eq "renamed onto a shared file" new "$(cat "$A/g3")"
 eq "the other workspace keeps the original" g3 "$(cat "$B/g3")"
-eq "git status in w1" "$(printf ' D dup1\n D g1\n D g2\n M g3\n?? g1b')" "$(W1 status --porcelain)"
+# Renaming the directory copies its files up, but the kernel keeps their
+# entries, with the shared inode.
+cat "$A/d/b.txt" "$B/d/b.txt" >/dev/null
+mv "$A/d" "$A/d2"; rm "$A/d2/b.txt"
+check "removed in a renamed directory" test ! -e "$A/d2/b.txt"
+eq "the other workspace keeps it" b "$(cat "$B/d/b.txt")"
+if [ -n "${watch:-}" ]; then
+    sleep 0.5; kill "$watch"
+    eq "w2's files untouched (inotify)" "" "$(cat "$T/events")"
+fi
+eq "git status in w1" "$(printf ' D d/b.txt\n D d/c.txt\n D dup1\n D g1\n D g2\n M g3\n?? d2/\n?? g1b')" \
+    "$(W1 status --porcelain)"
 check "git status in w2 clean" test -z "$(W2 status --porcelain)"
 }
 

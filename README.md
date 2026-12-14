@@ -19,14 +19,13 @@ own branch and every reviewer any revision, side by side, without
   in 0.87 s; `git worktree add` takes over 17 s and 5.5 GiB of disk. Nothing is
   copied: gitfold reads unchanged files straight from git.
 - **A real checkout to every tool.** Each folder is a linked git worktree, so
-  `git status`, `commit`, `push`, editors, `rg` and agents work as usual, and
-  reads run close to native speed once warm.
+  `git status`, `commit`, `push`, editors, `rg` and agents work as usual.
 - **Costs only what you change.** A workspace stores just the files you edit,
   as plain files under `.git/gitfold/`, keeps them across unmounts and gitfold
   crashes, and drops them once you commit.
-- **Dozens side by side.** Snapshots, and workspaces, of nearby revisions
-  share memory and page cache. A Chromium workspace costs about 125 MB of
-  daemon memory.
+- **Dozens side by side.** Snapshots of nearby revisions share memory and page
+  cache; workspaces share page cache with each other. A Chromium workspace
+  costs about 125 MB of daemon memory.
 - **Your repository, as is.** Works on your existing clone: no new clone, no
   server. Branches and commits are ordinary git.
 - **Agents building on each other's work.** A branch built on another takes
@@ -41,8 +40,8 @@ own branch and every reviewer any revision, side by side, without
   [Performance](docs/reference.md#performance).
 - **Reads cost round trips.** The first `rg` over Chromium takes about 3 s,
   against 0.4 s natively, as gitfold decompresses files from git; later runs
-  take 1.0 s, as every file opened is a round trip to gitfold (the price of
-  sharing page cache between workspaces; 0.4 s with `--no-share-inodes`).
+  take 1.0 s: each open is a round trip to gitfold, the price of sharing page
+  cache between workspaces (0.4 s with `--no-share-inodes`).
 - **Not quite a checkout.** gitfold shows Git LFS files as pointers, doesn't
   apply `.gitattributes` filters, can't initialise submodules, and gives
   unchanged files a fixed modification time. See [Differences from a

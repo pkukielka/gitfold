@@ -1,7 +1,6 @@
 //! What an inode is: attributes, lookups, directory listings and content,
 //! answered from the snapshot and workspace registries and the shared store.
 
-use std::cell::Cell;
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -13,7 +12,7 @@ use log::error;
 use super::Core;
 use super::content::Loaded;
 use super::offsets;
-use super::shared::{Share, ShareFn};
+use super::shared::ShareFn;
 use super::views::{Item, ViewDir};
 use super::workspace::{Found, GITFILE_LOCAL, Obj, Read, TASKLINK_LOCAL, Workspace};
 use super::workspaces::Slot;
@@ -259,21 +258,16 @@ impl Core {
             && let WsNode::Entry(ws, _) = self.ws_node(slot, local)?
             && !(local == 0 && (name == b".git" || ws.task_name() == Some(name)))
         {
-            let demoted = Cell::new(false);
-            let share = |file_id, dir: &[u8]| {
-                let share = self.shared.lookup(&self.store, pid, file_id, dir, name);
-                demoted.set(matches!(share, Share::Demote));
-                share
-            };
+            let share =
+                |file_id, dir: &[u8]| self.shared.lookup(&self.store, pid, file_id, dir, name);
             let share: Option<ShareFn> = self.share_inodes.then_some(&share);
             // The lookup already resolved the entry; `attr` would do it again.
-            let found = ws.lookup(&self.store, local, name, share);
-            if demoted.get() {
-                self.after_demotion(parent.0, name);
-            }
-            return match found? {
+            return match ws.lookup(&self.store, local, name, share)? {
                 (Found::Shared(ino), obj) => self.obj_attr(ino, &obj),
-                (Found::Node(child), obj) => {
+                (found @ (Found::Node(child) | Found::Demoted(child)), obj) => {
+                    if let Found::Demoted(_) = found {
+                        self.after_demotion(parent.0, name);
+                    }
                     let attr = self.obj_attr(inode::ws(slot, child), &obj);
                     if attr.is_err() {
                         ws.forget(child, 1); // the kernel gets no reference
@@ -527,20 +521,14 @@ impl Core {
     }
 
     /// After `name` in directory `parent` was demoted (`fs::shared`), has the
-    /// kernel drop its entry, from another thread: a readdirplus of `parent`
-    /// in flight may have read it as shared before, and would then install
-    /// the shared inode over the private one, for a year. The invalidation
-    /// takes `parent`'s lock exclusively, so it runs after any such listing
-    /// (the kernel holds that lock shared across one) and drops what it put
-    /// there; the next lookup gets the private inode.
+    /// kernel drop its entry, later (`entry_later`): a readdirplus of
+    /// `parent` in flight may have read it as shared before, and would then
+    /// install the shared inode over the private one, for a year. The
+    /// invalidation takes `parent`'s lock exclusively, so it runs after any
+    /// such listing (the kernel holds that lock shared across one) and drops
+    /// what it put there; the next lookup gets the private inode.
     fn after_demotion(&self, parent: u64, name: &[u8]) {
-        let (names, name) = (self.names.clone(), name.to_vec());
-        let spawned = std::thread::Builder::new()
-            .name("demote".into())
-            .spawn(move || names.entry(parent, &name));
-        if let Err(e) = spawned {
-            error!("invalidating a demoted entry: {e}");
-        }
+        self.names.entry_later(parent, name);
     }
 
     /// The file shared inode `ino` stands for.

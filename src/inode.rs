@@ -15,7 +15,7 @@
 //! - view entries (`@committed/N/...`): `FILE_BIT | WS_BIT | view_slot << 44 |
 //!   local`, `local` derived from the path as for workspaces (0: the view's
 //!   root): a view's content changes, its paths keep their inodes.
-//! - shared workspace files (`--share-inodes`): `FILE_BIT | SHARED_BIT | hash`,
+//! - shared workspace files (unless `--no-share-inodes`): `FILE_BIT | SHARED_BIT | hash`,
 //!   the hash of the blob id and path (`shared`), so the same file at the same
 //!   path has the same inode in every workspace, stable across remounts.
 //!   Unlike snapshot files they keep their write bits, and identical files at
@@ -98,24 +98,20 @@ pub fn view(slot: u32, local: u64) -> u64 {
 /// workspace and after a remount.
 pub fn shared(oid: &[u8], dir: &[u8], name: &[u8]) -> u64 {
     let slash: &[u8] = if dir.is_empty() { b"" } else { b"/" };
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in oid.iter().chain(dir).chain(slash).chain(name) {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    FILE_BIT | SHARED_BIT | (h & SHARED_MASK)
+    FILE_BIT | SHARED_BIT | (fnv1a(oid.iter().chain(dir).chain(slash).chain(name)) & SHARED_MASK)
 }
 
 /// Preferred local inode part for a workspace path (relative, no leading `/`):
 /// FNV-1a of the path, never 0. Deterministic, so the inode low 32 bits written
 /// into the workspace's git index at creation match `stat` after any remount.
 pub fn path_local(path: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in path {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    (h & WS_LOCAL_MASK).max(1)
+    (fnv1a(path) & WS_LOCAL_MASK).max(1)
+}
+
+fn fnv1a<'a>(bytes: impl IntoIterator<Item = &'a u8>) -> u64 {
+    bytes.into_iter().fold(0xcbf29ce484222325, |h, &b| {
+        (h ^ b as u64).wrapping_mul(0x100000001b3)
+    })
 }
 
 pub fn decode(ino: u64) -> Option<Ino> {
