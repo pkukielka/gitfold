@@ -255,7 +255,11 @@ impl Core {
         {
             // The lookup already resolved the entry; `attr` would do it again.
             let (child, obj) = ws.lookup(&self.store, local, name)?;
-            return self.obj_attr(inode::ws(slot, child), &obj);
+            let attr = self.obj_attr(inode::ws(slot, child), &obj);
+            if attr.is_err() {
+                ws.forget(child, 1); // the kernel gets no reference
+            }
+            return attr;
         }
         if let Ino::View { slot, local } = decode(parent.0)? {
             // Counts the kernel's reference, as for workspaces.
@@ -404,9 +408,10 @@ impl Core {
         mut emit: impl FnMut(u64, u64, &[u8], FileAttr) -> bool,
     ) -> Result<(), Errno> {
         // `.`, `..` and the root's virtual entries (`.git`, the task link) come
-        // first, so they're sent before `page` takes the workspace lock: their
-        // attributes take it too (parking_lot read locks don't nest while a
-        // writer waits).
+        // first. Their attributes are looked up before `page` takes the
+        // workspace lock, as they take it too (parking_lot read locks don't
+        // nest while a writer waits), but sent under it: a request that parks
+        // there has added nothing to its reply.
         let mut fixed = dots(inode::ws(slot, local)).to_vec();
         if local == 0 {
             fixed.push((offsets::GITFILE, inode::ws(slot, GITFILE_LOCAL), b".git"));
@@ -414,10 +419,12 @@ impl Core {
                 fixed.push((offsets::TASKLINK, inode::ws(slot, TASKLINK_LOCAL), name));
             }
         }
-        if self.emit_fixed(&fixed, offset, &mut emit)? {
-            return Ok(());
-        }
         let last_fixed = fixed.last().map_or(0, |f| f.0);
+        let fixed = fixed
+            .into_iter()
+            .filter(|f| f.0 > offset)
+            .map(|(off, ino, name)| Ok((off, ino, name, self.attr(ino)?)))
+            .collect::<Result<Vec<_>, Errno>>()?;
         ws.page(&self.store, local, |page| -> Result<(), Errno> {
             let entries = &page.listing.entries;
             if offset >= end(entries, last_fixed) {
@@ -426,6 +433,11 @@ impl Core {
                 // this request rebuild it.)
                 page.done();
                 return Ok(());
+            }
+            for (off, ino, name, attr) in fixed {
+                if emit(off, ino, name, attr) {
+                    return Ok(());
+                }
             }
             for (off, name, entry) in offsets::after(entries, offset) {
                 // Readdirplus entries count as kernel references, so the node is

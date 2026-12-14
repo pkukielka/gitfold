@@ -1,20 +1,32 @@
-//! Waits for a workspace's `layers` lock, made visible: every request to the
-//! workspace takes it (shared to read, exclusive to change), each waiting
-//! request holds one of the daemon's request threads, and a long hold (a base
-//! move, a large removal) would otherwise show only as hung commands. A wait
-//! over `SLOW` is logged (at most every `WARN_EVERY` per workspace), and
-//! counted for the summary at unmount.
+//! Requests to a workspace never wait on a request thread. One that would
+//! (its workspace's `layers` lock taken, a whole file to copy up) is
+//! parked instead: queued on the workspace with its reply (and its data,
+//! for a write), and run by a thread of the workspace's own, in order, while
+//! the request thread goes on serving others. So a busy workspace (a base
+//! move, a large removal, a slow disk) never holds request threads, and the
+//! rest of the mount keeps answering; its parked requests are answered late,
+//! not refused.
 //!
-//! And bounded: with `park_above` request threads already blocked on
-//! workspaces' locks, a request to a workspace whose lock is taken is parked
-//! (`admission`, `park`) instead: queued on the workspace, with its reply
-//! (and its data, for a write), and run by a thread of the workspace's own
-//! once that one is free, while the request thread goes on serving others. So
-//! requests piling up on one busy workspace (or a few) never take every
-//! request thread, and the rest of the mount keeps answering; the parked
-//! requests are answered late, not refused. Parking a write reorders nothing that request threads
-//! running at once don't already: the kernel serialises the requests whose
-//! order matters.
+//! - **Every request runs inline first** (`inline`), even with requests
+//!   parked: none of them is answered yet, so overtaking them breaks no
+//!   order a caller could see. One that needs no lock (the `.git` file,
+//!   the task link) is answered even while the workspace is held.
+//! - **Inline, it stops where it would wait** (`would_block`) for a lock
+//!   longer than `PARK_AFTER` (each lock: a write may wait for two):
+//!   before changing anything, it returns, and the request
+//!   parks and runs again on the workspace's thread, where it may wait. (A
+//!   lock held briefly, by a create or a read, is waited for: parked, the
+//!   request could queue behind slow ones, a copy-up fetching its content.)
+//!   A lock taken to read can't
+//!   change anything, so a later one may still stop it; a lock taken to
+//!   change may have changed something, so past it a lock (to read the
+//!   attributes of what it made) waits, briefly.
+//! - Waits for the lock (on the workspace's thread, a fork)
+//!   are made visible: one over `SLOW` is logged (at most every
+//!   `WARN_EVERY` per workspace), and counted for the summary at unmount.
+//!
+//! Parking reorders nothing that request threads running at once don't
+//! already: the kernel serialises the requests whose order matters.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -22,69 +34,82 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use fuser::Errno;
 use log::{info, warn};
 use parking_lot::{Mutex, RwLockReadGuard, RwLockWriteGuard};
 
 use super::{Layers, Workspace};
 
-/// Request threads blocked on workspaces' locks now (not the threads running
-/// parked requests).
-static BLOCKED: AtomicUsize = AtomicUsize::new(0);
+/// What an inline request returns where it would wait (`would_block`):
+/// never a reply, the request parks.
+const WOULD_BLOCK: Errno = Errno::EAGAIN;
 
-/// From this many blocked request threads on, requests are parked.
-static PARK_ABOVE: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// How long an inline request waits for a lock before it parks: longer
+/// than a request holds one, far shorter than a base move or a copy-up.
+pub(super) const PARK_AFTER: Duration = Duration::from_millis(5);
+
+/// Where this thread's request stands (`inline`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Inline {
+    /// Not running a request inline: waits where it must.
+    No,
+    /// On a workspace's thread, running parked requests again (`park`):
+    /// waits where it must; counted on their first try (`rerun`).
+    Rerun,
+    /// Inline, changed nothing yet: stops where it would wait.
+    Fresh,
+    /// Inline, past a lock taken to change: may have changed something, so
+    /// a later lock waits; a copy-up, checked before any change, still stops.
+    Locked,
+    /// Stopped: parks.
+    Parks,
+}
 
 thread_local! {
-    /// The thread runs a workspace's parked requests (`park`).
-    static PARKED_RUNNER: Cell<bool> = const { Cell::new(false) };
-    /// The thread runs a request admitted with a place in `BLOCKED` held for
-    /// it (`GitFold::admit`): its waits are counted already.
-    static COUNTED: Cell<bool> = const { Cell::new(false) };
+    static INLINE: Cell<Inline> = const { Cell::new(Inline::No) };
 }
 
-/// Whether this thread's waits for a lock are counted in `BLOCKED` as they
-/// happen.
-fn counted_here() -> bool {
-    !PARKED_RUNNER.get() && !COUNTED.get()
+/// Runs request `f` inline on this request thread: where it would wait, it
+/// stops instead (`parks`).
+pub fn inline<T>(f: impl FnOnce() -> T) -> T {
+    as_state(Inline::Fresh, f)
 }
 
-/// A place in `BLOCKED` held while an admitted request runs; made only by
-/// `take` (the private field), as dropping one frees a place.
-pub struct Place(());
-
-/// What to do with a request to a workspace (`Workspace::admission`).
-pub enum Admission {
-    /// Run it now, holding the place taken for it, if the lock is taken.
-    Now(Option<Place>),
-    /// Park it (`Workspace::park`).
-    Park,
-}
-
-impl Place {
-    /// Takes one, if fewer than `PARK_ABOVE` are taken.
-    fn take() -> Option<Place> {
-        let limit = PARK_ABOVE.load(Ordering::Relaxed);
-        BLOCKED
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < limit).then_some(n + 1)
-            })
-            .ok()?;
-        COUNTED.set(true);
-        Some(Place(()))
+/// Runs `f` with this thread in `state`, restored after, even if `f` panics.
+fn as_state<T>(state: Inline, f: impl FnOnce() -> T) -> T {
+    struct Restore(Inline);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INLINE.set(self.0);
+        }
     }
+    let _restore = Restore(INLINE.replace(state));
+    f()
 }
 
-impl Drop for Place {
-    fn drop(&mut self) {
-        COUNTED.set(false);
-        BLOCKED.fetch_sub(1, Ordering::Relaxed);
-    }
+/// Whether the request running inline stopped where it would wait: its
+/// reply must not be sent, the request parks.
+pub fn parks() -> bool {
+    INLINE.get() == Inline::Parks
 }
 
-/// Parks requests once `n` request threads are blocked on workspaces' locks
-/// (half the request threads: with one, every request to a busy workspace).
-pub fn park_above(n: usize) {
-    PARK_ABOVE.store(n, Ordering::Relaxed);
+/// Whether this thread runs a parked request again: it was counted when it
+/// first ran, inline (`fs::stats`).
+pub fn rerun() -> bool {
+    INLINE.get() == Inline::Rerun
+}
+
+/// Whether the request runs inline and may still stop (a copy-up: before
+/// any change).
+pub(super) fn may_park() -> bool {
+    matches!(INLINE.get(), Inline::Fresh | Inline::Locked)
+}
+
+/// Stops the request running inline (see `parks`): the error it returns,
+/// never replied.
+pub(super) fn would_block() -> Errno {
+    INLINE.set(Inline::Parks);
+    WOULD_BLOCK
 }
 
 /// A request to run later, with its reply.
@@ -115,6 +140,46 @@ pub(super) struct Waits {
 }
 
 impl Workspace {
+    /// The layers, shared, for a request that only reads: inline, if the
+    /// lock is taken, it stops, as at any later lock (see the module).
+    pub(super) fn read_or_park(&self) -> Result<RwLockReadGuard<'_, Layers>, Errno> {
+        match INLINE.get() {
+            Inline::Fresh => self.layers.try_read_for(PARK_AFTER).ok_or_else(would_block),
+            _ => Ok(self.shared()),
+        }
+    }
+
+    /// The layers, shared, for a request that changes files under it (a
+    /// write): inline, if the lock is taken, it stops; past it, it waits.
+    pub(super) fn shared_or_park(&self) -> Result<RwLockReadGuard<'_, Layers>, Errno> {
+        match INLINE.get() {
+            Inline::Fresh => {
+                let layers = self
+                    .layers
+                    .try_read_for(PARK_AFTER)
+                    .ok_or_else(would_block)?;
+                INLINE.set(Inline::Locked);
+                Ok(layers)
+            }
+            _ => Ok(self.shared()),
+        }
+    }
+
+    /// The layers, exclusive (to change), for a request: as `shared_or_park`.
+    pub(super) fn exclusive_or_park(&self) -> Result<RwLockWriteGuard<'_, Layers>, Errno> {
+        match INLINE.get() {
+            Inline::Fresh => {
+                let layers = self
+                    .layers
+                    .try_write_for(PARK_AFTER)
+                    .ok_or_else(would_block)?;
+                INLINE.set(Inline::Locked);
+                Ok(layers)
+            }
+            _ => Ok(self.exclusive()),
+        }
+    }
+
     /// The layers, shared (to read).
     pub(super) fn shared(&self) -> RwLockReadGuard<'_, Layers> {
         if let Some(layers) = self.layers.try_read() {
@@ -139,17 +204,11 @@ impl Workspace {
 
     fn waiting(&self) -> Instant {
         self.waits.waiting.fetch_add(1, Ordering::Relaxed);
-        if counted_here() {
-            BLOCKED.fetch_add(1, Ordering::Relaxed);
-        }
         Instant::now()
     }
 
     /// A wait that started at `started` ended.
     fn waited(&self, started: Instant) {
-        if counted_here() {
-            BLOCKED.fetch_sub(1, Ordering::Relaxed);
-        }
         let others = self.waits.waiting.fetch_sub(1, Ordering::Relaxed) - 1;
         let took = started.elapsed();
         if took < SLOW {
@@ -169,24 +228,8 @@ impl Workspace {
         }
     }
 
-    /// Whether a request (which takes this workspace's lock) runs now or is
-    /// parked (see the module): parked if the lock is taken and enough request
-    /// threads are blocked on locks already. Decided before the request's
-    /// arguments are copied for parking, which most never need.
-    pub fn admission(&self) -> Admission {
-        let taken = self.layers.try_read().is_none();
-        if !taken || PARKED_RUNNER.get() {
-            return Admission::Now(None);
-        }
-        // Run here if one of the places of threads allowed to block is free,
-        // taken atomically (requests arrive together) and held throughout.
-        match Place::take() {
-            Some(place) => Admission::Now(Some(place)),
-            None => Admission::Park,
-        }
-    }
-
-    /// Parks request `job`, to run once the lock is free (see the module).
+    /// Parks request `job`, to run on the workspace's thread after the ones
+    /// parked before it (see the module).
     pub fn park(self: &Arc<Self>, job: Job) {
         let mut parked = self.parked.lock();
         parked.jobs.push_back(job);
@@ -198,7 +241,7 @@ impl Workspace {
         let spawned = std::thread::Builder::new()
             .name(format!("parked {}", self.state.branch))
             .spawn(move || {
-                PARKED_RUNNER.set(true);
+                INLINE.set(Inline::Rerun);
                 loop {
                     let job = {
                         let mut parked = ws.parked.lock();
@@ -219,19 +262,15 @@ impl Workspace {
         if let Err(e) = spawned {
             // Run here then, as without parking.
             warn!(
-                "workspace {}: can't start a thread for parked requests: {e}",
+                "workspace {}: can't start a thread for parked requests ({e}): they wait on this one",
                 self.state.branch
             );
             parked.running = false;
             let jobs: Vec<_> = parked.jobs.drain(..).collect();
-            drop(parked);
-            jobs.into_iter().for_each(|job| job());
+            drop(parked); // the jobs wait: not holding up others parking
+            as_state(Inline::Rerun, || jobs.into_iter().for_each(|job| job())); // counted already
         } else {
-            log::debug!(
-                "workspace {}: busy, requests parked ({} request threads blocked)",
-                self.state.branch,
-                BLOCKED.load(Ordering::Relaxed)
-            );
+            log::debug!("workspace {}: busy, requests parked", self.state.branch);
         }
     }
 

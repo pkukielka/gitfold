@@ -684,6 +684,34 @@ Example: deleting `src/a.c` appends a whiteout for it; `mkdir src` after
   mount. FUSE passthrough would give changed files native speed, but it works
   only through `open`, and enabling opens for the mount made warm snapshot reads
   ~4x slower (spark `rg` 42 to 177 ms).
+- *A workspace's requests never wait on a request thread*
+  (`workspace::waits`). A request that would wait is parked: queued on the
+  workspace with its reply and run, in order, by a thread of the
+  workspace's own, while the request thread serves others. It would wait
+  for the workspace's lock, held by a base move, a removal or a large
+  change, or for a copy: a whole file to copy up, a directory copied on
+  rename. An earlier version let up to half the request threads block
+  before parking, so a slow disk or a long base move still held them.
+  - Every request runs inline first, even with requests parked: those are
+    not answered yet, so overtaking them breaks no order a caller could
+    see. Where it would wait for a lock over 5 ms, or copy, it stops before
+    changing anything and parks, to run again from the start.
+  - The operation decides at the point it would wait; no pre-check can
+    disagree with it. So a request that needs no lock (the `.git` file) is
+    answered even while the workspace is held.
+  - A lock held briefly (by a create, a read) is waited for. Parking on any
+    collision queued such requests behind slow ones (a copy-up fetching its
+    content), and ran a workspace's creates one at a time under heavy
+    reads.
+  - Locks taken to read leave a request free to stop. Past a lock taken to
+    change, it may have changed something, so a later lock (to read the
+    attributes of what it made) waits, briefly.
+  - `fsync` goes to 4 sync threads of its own, not the workspace's thread,
+    where a disk sync would hold up every request queued behind it. If the
+    workspace is held, it parks there like any request rather than hold a
+    sync thread other workspaces need, and then syncs there. It syncs
+    without the lock: the file, once open, is synced whatever happens to
+    its name.
 - *Refusing a branch checked out elsewhere*, as `git worktree add` does: two
   checkouts of one branch go stale as soon as one commits.
 - *Implicit creation for existing branches only*: a lookup never creates a
