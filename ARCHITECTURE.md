@@ -431,6 +431,12 @@ about 0.66 s on 24 threads (6.6 GB/s, `gitfold bench-read`).
   is slow and memory-hungry on large repositories, and libgit2 bindings for Go
   are unmaintained. On monorepos the object database is the hot path, so that
   decided it for Rust + gitoxide.
+- *FUSE over io_uring (shipped in #97, removed):* a ring per CPU, from a fork of
+  fuser. It made three scans at once 6-10% faster, cold scans of ten workspaces
+  22% faster, and with kernel opens on, one scan 5% faster and several at once
+  15-50% (`bench/RESULTS.md`, 2026-12-14). Not enough for what it cost: a fuser fork to
+  maintain, root to turn on the kernel's `enable_uring`, and parked requests
+  holding ring entries, which needed rings that grow (#98).
 
 ### Shared, content-addressed store
 

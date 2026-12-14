@@ -9,6 +9,7 @@
 #                then warm-status, git status again
 #   big-reads    an rg in @HEAD~1 while the 3 largest files are read
 # usage: bench/threads.sh <repo> <threads>...
+#   MOUNT_FLAGS (word-split) go to each mount, e.g. MOUNT_FLAGS=--kernel-open.
 set -uo pipefail
 # Absolute: the cleanup runs from `/`.
 BIN=$(realpath "$(dirname "$0")/../target/release/gitfold")
@@ -16,7 +17,8 @@ REPO=$(realpath "$1"); shift
 MNT=/tmp/gf-threads/mnt; mkdir -p $MNT
 ms() { echo $(( ($(date +%s%N) - $1) / 1000000 )); }
 up() {
-    $BIN mount --foreground --prewarm none --threads "$t" "$REPO" $MNT \
+    # shellcheck disable=SC2086 # several flags
+    $BIN mount --foreground --prewarm none --threads "$t" ${MOUNT_FLAGS:-} "$REPO" $MNT \
         >>/tmp/gf-threads/threads-$t.log 2>&1 & PID=$!
     for _ in $(seq 200); do mountpoint -q $MNT && return; sleep 0.05; done
     # Timing a missing mount would print bogus figures.
