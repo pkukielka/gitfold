@@ -63,8 +63,7 @@ pub struct MountArgs {
     /// its CPU (--threads then doesn't apply). Needs Linux 6.14 or later with
     /// the fuse module's `enable_uring` parameter set (root: echo Y >
     /// /sys/module/fuse/parameters/enable_uring); otherwise the mount serves
-    /// over /dev/fuse as without it. Experimental: many requests waiting on a
-    /// busy workspace can stall, or hang, the mount (ARCHITECTURE.md).
+    /// over /dev/fuse as without it. Experimental.
     #[arg(long)]
     pub io_uring: bool,
     /// Have the kernel send open/release for every file (slower; for

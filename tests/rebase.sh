@@ -263,6 +263,7 @@ R branch big
 BW=$MNT/big BS=$REPO/.git/gitfold/big
 BG() { git -C "$BW" -c user.name=t -c user.email=t@t "$@"; }
 big_base() { [ "$(cat "$BS/base" 2>/dev/null)" = "$(R rev-parse big)" ]; }
+wait_big_base() { for _ in $(seq 100); do big_base && return 0; sleep 0.1; done; return 1; }
 in_upper() { find "$BS/upper/$1" -type f 2>/dev/null | wc -l; }
 # Each comparison of an upper file with the base's takes 5 ms (as a large
 # file's would): the 400 files a commit leaves take 2 s to drop.
@@ -366,5 +367,35 @@ BG checkout -q -- bulk2
 rm "$W/probe-busy" "$BW/probe-sync"
 for _ in $(seq 100); do big_base && break; sleep 0.1; done
 check "base follows" big_base
+unmount_fs
+
+echo "== over io_uring, many held requests from one CPU stall none of its others"
+# 60 held lookups, more than a ring starts with (RING_DEPTH, 32): it grows
+# (ARCHITECTURE.md, FUSE over io_uring).
+from=$(wc -l <"$LOG")
+transport() { tail -n +"$((from + 1))" "$LOG" | grep -o "serving over io_uring\|io_uring unavailable"; }
+RUST_LOG=info MOUNT_FLAGS= GITFOLD_TEST_MOVE_DELAY_MS=4000 mount_fs --io-uring
+for _ in $(seq 50); do [ -n "$(transport)" ] && break; sleep 0.1; done
+# One of the CPUs this test may run on (taskset fails on one it may not).
+cpu=$(taskset -cp $$ | sed 's/.*: *//; s/[-,].*//')
+if [ "$(transport)" != "serving over io_uring" ]; then
+    echo "  skipped: no rings here (Linux 6.14+ with enable_uring)"
+else
+    ls "$W" >/dev/null
+    echo w >>"$BW/bulk/f3"; BG commit -qam held
+    sleep 2                                # the move holds big's lock
+    pids=
+    for i in $(seq 100 159); do            # each a lookup of its own (names never seen)
+        taskset -c "$cpu" stat "$BW/bulk2/none$i" >/dev/null 2>&1 &
+        pids="$pids $!"
+    done
+    sleep 0.5
+    s=$(date +%s%N); taskset -c "$cpu" sh -c "echo x >'$W/probe-ring'"; took=$(ms_since "$s")
+    check "a create from CPU $cpu answers meanwhile ($took ms)" test "$took" -lt 1000
+    check "  and made the file" test -f "$W/probe-ring"
+    wait $pids
+    rm -f "$W/probe-ring"
+    check "base follows" wait_big_base
+fi
 unmount_fs
 finish
