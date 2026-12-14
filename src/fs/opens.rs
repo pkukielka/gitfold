@@ -15,6 +15,9 @@
 //! - **Threads of their own, not a rayon pool:** an open loads trees with
 //!   `par_iter` holding `Workspaces::creating`; a pool thread waiting there
 //!   could take up another open, which waits for that very lock.
+//!
+//! The same queue, with threads of its own, runs fsyncs (`Core::syncs`):
+//! they wait for the disk, keyed by inode.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
@@ -25,7 +28,7 @@ use log::error;
 use parking_lot::{Condvar, Mutex};
 
 /// Opens running at once; more queue.
-const THREADS: usize = 16;
+pub const THREADS: usize = 16;
 
 /// A lookup, with its reply.
 pub type Lookup = Box<dyn FnOnce() + Send>;
@@ -53,23 +56,24 @@ struct State {
 }
 
 impl Opens {
-    pub fn new() -> Self {
+    /// `threads` threads named `{name}-{i}`.
+    pub fn new(threads: usize, name: &str) -> Self {
         let queue = Arc::new(Queue {
             state: Mutex::default(),
             ready: Condvar::new(),
         });
-        let started = (0..THREADS)
+        let started = (0..threads)
             .filter(|i| {
                 let queue = queue.clone();
                 std::thread::Builder::new()
-                    .name(format!("open-{i}"))
+                    .name(format!("{name}-{i}"))
                     .spawn(move || queue.serve())
-                    .inspect_err(|e| error!("starting an open thread: {e}"))
+                    .inspect_err(|e| error!("starting a {name} thread: {e}"))
                     .is_ok()
             })
             .count();
         if started == 0 {
-            error!("no open threads: opens run in place");
+            error!("no {name} threads: their work runs in place");
         }
         Opens {
             queue: (started > 0).then_some(queue),
@@ -134,7 +138,7 @@ impl Queue {
 /// `lookup`; one that panics drops its reply, which answers EIO.
 fn guarded(lookup: Lookup) {
     if catch_unwind(AssertUnwindSafe(lookup)).is_err() {
-        error!("a lookup opening a name panicked");
+        error!("a job off the request threads (an open, an fsync) panicked");
     }
 }
 
@@ -147,7 +151,7 @@ mod tests {
 
     #[test]
     fn lookups_of_a_name_being_opened_run_after_its_open() {
-        let opens = Opens::new();
+        let opens = Opens::new(THREADS, "open");
         let (go, wait) = mpsc::channel::<()>();
         let (done, finished) = mpsc::channel();
         let opened = Arc::new(AtomicUsize::new(0));
@@ -192,7 +196,7 @@ mod tests {
 
     #[test]
     fn a_panicking_lookup_lets_the_others_run() {
-        let opens = Opens::new();
+        let opens = Opens::new(THREADS, "open");
         let (done, finished) = mpsc::channel();
         let (go, wait) = mpsc::channel::<()>();
         opens.run(

@@ -56,8 +56,8 @@ use crate::state::{self, StateDir, join};
 use crate::store::{Lower, Store};
 use nodes::Nodes;
 use times::{Stamp, Times};
-pub use waits::{Admission, park_above};
 use waits::{Parked, Waits};
+pub use waits::{inline, parks, rerun};
 
 /// `local` of the virtual `.git` file in the workspace root.
 pub const GITFILE_LOCAL: u64 = inode::WS_LOCAL_MASK;
@@ -111,7 +111,8 @@ pub struct Workspace {
     layers: RwLock<Layers>,
     /// The waits for `layers` (see `waited`).
     waits: Waits,
-    /// Requests parked while `layers` is taken (see `park`).
+    /// Requests parked, to run in order on a thread of the workspace's own
+    /// (see `park`).
     parked: Mutex<Parked>,
     nodes: Mutex<Nodes>,
     /// Serializes copy-ups, which writers do under a shared `layers`.
@@ -390,7 +391,16 @@ impl Workspace {
 
     /// The object of node `local` (0: the workspace directory).
     pub fn resolve_local(&self, store: &Store, local: u64) -> Result<Obj, Errno> {
-        let layers = self.shared();
+        // The root is its upper directory, which no change renames: read
+        // without the lock, so listing the workspaces (on a request thread,
+        // not inline: it can't park) doesn't wait for one. (Only if it can't
+        // be read, resolved as any node.)
+        if local == 0
+            && let Ok(meta) = self.upper_meta(&self.upper_path(b""))
+        {
+            return Ok(Obj::Upper(meta));
+        }
+        let layers = self.read_or_park()?;
         let path = self.path(local)?;
         self.resolve_in(store, &layers, &path)
     }
@@ -398,7 +408,7 @@ impl Workspace {
     /// Looks up `name` in directory `parent` (the adapter answers the root's
     /// `.git`) and counts the kernel's reference; returns its local id and object.
     pub fn lookup(&self, store: &Store, parent: u64, name: &[u8]) -> Result<(u64, Obj), Errno> {
-        let layers = self.shared();
+        let layers = self.read_or_park()?;
         let dir = self.path(parent)?;
         let obj = self.resolve_in(store, &layers, &join(&dir, name))?;
         Ok((self.nodes.lock().claim(parent, name, &dir), obj))
@@ -420,7 +430,7 @@ impl Workspace {
         local: u64,
         f: impl FnOnce(&Page) -> R,
     ) -> Result<R, Errno> {
-        let layers = self.shared();
+        let layers = self.read_or_park()?;
         // Read before building: a copy-up (which runs under the read lock too)
         // finishing mid-build bumps it, so that listing is cached as stale.
         let generation = self.generation.load(Ordering::Acquire);
@@ -519,7 +529,7 @@ impl Workspace {
     /// caller's cache. Holds `layers` throughout, so a concurrent rename can't
     /// substitute another file's bytes (which the kernel would then cache).
     pub fn read(&self, store: &Store, local: u64, offset: u64, size: u32) -> Result<Read, Errno> {
-        let layers = self.shared();
+        let layers = self.read_or_park()?;
         let path = self.path(local)?;
         match self.resolve_in(store, &layers, &path)? {
             Obj::Upper(meta) if meta.is_file() => {
@@ -542,7 +552,7 @@ impl Workspace {
 
     /// The target of symlink `local` (upper bytes, or the lower file id).
     pub fn readlink(&self, store: &Store, local: u64) -> Result<Read, Errno> {
-        let layers = self.shared();
+        let layers = self.read_or_park()?;
         let path = self.path(local)?;
         match self.resolve_in(store, &layers, &path)? {
             Obj::Upper(_) => {

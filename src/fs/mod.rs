@@ -43,7 +43,7 @@ mod workspaces;
 
 pub use views::Kind as ViewKind;
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -101,6 +101,9 @@ const NO_CACHE: Duration = Duration::ZERO;
 /// 6% longer than none there), 64 KiB 4% longer, 4 KiB 11%.
 const INLINE_BYTES: u64 = 16 << 10;
 
+/// Fsyncs running at once (`Core::syncs`); more queue.
+const SYNC_THREADS: usize = 4;
+
 pub struct Options {
     /// Let the kernel skip open/release round trips (`FUSE_NO_OPEN_SUPPORT`).
     pub no_open: bool,
@@ -157,6 +160,11 @@ pub struct Core {
     removals_closed: Arc<parking_lot::Mutex<bool>>,
     /// Lookups that may open something, off the request threads.
     opens: Opens,
+    /// Fsyncs, off the request threads: they wait for the disk. Not on a
+    /// workspace's parked-request thread, which would hold the requests
+    /// after them (rg's reads too) until the sync ends: only one that
+    /// parked, as the workspace was held, syncs there.
+    syncs: Opens,
     /// Set as unmounting starts: lookups on open threads then open nothing
     /// (`lookup_opening`). Not `removals_closed`, held by a removal while it
     /// runs.
@@ -184,7 +192,6 @@ impl Core {
             opts.track_reads,
         ));
         views::waiting_at_most(opts.request_threads / 2);
-        workspace::park_above(opts.request_threads / 2);
         let views = Arc::new(Views::new(
             common_dir.clone(),
             store.clone(),
@@ -218,7 +225,8 @@ impl Core {
                 .ok(),
             names,
             removals_closed: Arc::default(),
-            opens: Opens::new(),
+            opens: Opens::new(opens::THREADS, "open"),
+            syncs: Opens::new(SYNC_THREADS, "sync"),
             unmounting: AtomicBool::new(false),
             counters: Arc::default(),
         }
@@ -293,6 +301,17 @@ fn ws_node_ino(ino: u64) -> Option<(u32, u64)> {
     }
 }
 
+/// Answers `reply` with `answer`, unless the request running inline stopped
+/// to park (`workspace::parks`): then `reply` goes back, unanswered, to park
+/// with the request (`GitFold::admit`).
+fn unless_parked<R>(reply: R, answer: impl FnOnce(R)) -> Option<R> {
+    if workspace::parks() {
+        return Some(reply);
+    }
+    answer(reply);
+    None
+}
+
 /// Replies with `attr` (kept long), or the error.
 fn reply_attr(result: Result<FileAttr, Errno>, reply: ReplyAttr) {
     match result {
@@ -365,11 +384,14 @@ impl Filesystem for GitFold {
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let name = name.to_owned();
-        self.admit(parent.0, move |fs| fs.lookup_or_open(parent, name, reply));
+        self.core.admit(parent.0, reply, move |fs, reply| {
+            fs.lookup_or_open(parent, &name, reply)
+        });
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        self.admit(ino.0, move |fs| fs.getattr_now(ino, reply));
+        self.core
+            .admit(ino.0, reply, move |fs, reply| fs.getattr_now(ino, reply));
     }
 
     fn setattr(
@@ -390,13 +412,14 @@ impl Filesystem for GitFold {
         _flags: Option<BsdFileFlags>,
         reply: ReplyAttr,
     ) {
-        self.admit(ino.0, move |fs| {
+        self.core.admit(ino.0, reply, move |fs, reply| {
             fs.setattr_now(ino, mode, uid, gid, size, atime, mtime, reply)
         });
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
-        self.admit(ino.0, move |fs| fs.readlink_now(ino, reply));
+        self.core
+            .admit(ino.0, reply, move |fs, reply| fs.readlink_now(ino, reply));
     }
 
     fn mknod(
@@ -423,19 +446,23 @@ impl Filesystem for GitFold {
         reply: ReplyEntry,
     ) {
         let name = name.to_owned();
-        self.admit(parent.0, move |fs| {
+        self.core.admit(parent.0, reply, move |fs, reply| {
             fs.mkdir_now(parent, &name, mode, umask, reply)
         });
     }
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let name = name.to_owned();
-        self.admit(parent.0, move |fs| fs.unlink_now(parent, &name, reply));
+        self.core.admit(parent.0, reply, move |fs, reply| {
+            fs.unlink_now(parent, &name, reply)
+        });
     }
 
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let name = name.to_owned();
-        self.admit(parent.0, move |fs| fs.rmdir_now(parent, &name, reply));
+        self.core.admit(parent.0, reply, move |fs, reply| {
+            fs.rmdir_now(parent, &name, reply)
+        });
     }
 
     fn symlink(
@@ -448,7 +475,7 @@ impl Filesystem for GitFold {
     ) {
         let link_name = link_name.to_owned();
         let target = target.to_path_buf();
-        self.admit(parent.0, move |fs| {
+        self.core.admit(parent.0, reply, move |fs, reply| {
             fs.symlink_now(parent, &link_name, &target, reply)
         });
     }
@@ -465,7 +492,7 @@ impl Filesystem for GitFold {
     ) {
         let name = name.to_owned();
         let newname = newname.to_owned();
-        self.admit(parent.0, move |fs| {
+        self.core.admit(parent.0, reply, move |fs, reply| {
             fs.rename_now(parent, &name, newparent, &newname, flags, reply)
         });
     }
@@ -483,7 +510,9 @@ impl Filesystem for GitFold {
     }
 
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
-        self.admit(ino.0, move |fs| fs.open_now(ino, flags, reply));
+        self.core.admit(ino.0, reply, move |fs, reply| {
+            fs.open_now(ino, flags, reply)
+        });
     }
 
     fn create(
@@ -497,7 +526,7 @@ impl Filesystem for GitFold {
         reply: ReplyCreate,
     ) {
         let name = name.to_owned();
-        self.admit(parent.0, move |fs| {
+        self.core.admit(parent.0, reply, move |fs, reply| {
             fs.create_now(parent, &name, mode, umask, reply)
         });
     }
@@ -513,7 +542,9 @@ impl Filesystem for GitFold {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        self.admit(ino.0, move |fs| fs.read_now(ino, offset, size, reply));
+        self.core.admit(ino.0, reply, move |fs, reply| {
+            fs.read_now(ino, offset, size, reply)
+        });
     }
 
     fn write(
@@ -528,17 +559,18 @@ impl Filesystem for GitFold {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        // As `admit`, but the data is copied only to park the write; the
-        // place taken to run it now is held until it has run.
-        let _place = match self.workspace_of(ino.0).map(|ws| (ws.admission(), ws)) {
-            Some((workspace::Admission::Park, ws)) => {
-                let (core, data) = (Arc::clone(&self.core), data.to_vec());
-                return ws.park(Box::new(move || core.write_now(ino, offset, &data, reply)));
-            }
-            Some((workspace::Admission::Now(place), _)) => place,
-            None => None,
+        // As `admit`, but the data is copied only to park the write.
+        let Some(ws) = self.workspace_of(ino.0) else {
+            self.write_now(ino, offset, data, reply); // parks only in a workspace
+            return;
         };
-        self.write_now(ino, offset, data, reply);
+        let Some(reply) = workspace::inline(|| self.write_now(ino, offset, data, reply)) else {
+            return;
+        };
+        let (core, data) = (Arc::clone(&self.core), data.to_vec());
+        ws.park(Box::new(move || {
+            core.write_now(ino, offset, &data, reply); // waits there
+        }));
     }
 
     // ENOSYS makes the kernel stop sending these for the rest of the mount.
@@ -561,7 +593,13 @@ impl Filesystem for GitFold {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
-        self.admit(ino.0, move |fs| fs.fsync_now(ino, reply));
+        // Keyed by inode, which changes little: the kernel sends one fsync of
+        // a file at a time (it holds the inode's lock). One whose workspace
+        // is held parks there, as any request: waiting here, a few would
+        // hold up every other workspace's fsyncs.
+        let core = Arc::clone(&self.core);
+        let sync = move || core.admit(ino.0, reply, move |fs, reply| fs.fsync_now(ino, reply));
+        self.syncs.run(ino.0.to_string(), Box::new(sync));
     }
 
     fn forget(&self, _req: &Request, ino: INodeNo, nlookup: u64) {
@@ -596,7 +634,9 @@ impl Filesystem for GitFold {
         offset: u64,
         reply: ReplyDirectory,
     ) {
-        self.admit(ino.0, move |fs| fs.readdir_now(ino, offset, reply));
+        self.core.admit(ino.0, reply, move |fs, reply| {
+            fs.readdir_now(ino, offset, reply)
+        });
     }
 
     fn readdirplus(
@@ -607,7 +647,9 @@ impl Filesystem for GitFold {
         offset: u64,
         reply: ReplyDirectoryPlus,
     ) {
-        self.admit(ino.0, move |fs| fs.readdirplus_now(ino, offset, reply));
+        self.core.admit(ino.0, reply, move |fs, reply| {
+            fs.readdirplus_now(ino, offset, reply)
+        });
     }
 
     fn statfs(&self, _req: &Request, ino: INodeNo, reply: ReplyStatfs) {
@@ -645,13 +687,13 @@ impl Core {
         atime: Option<TimeOrNow>,
         mtime: Option<TimeOrNow>,
         reply: ReplyAttr,
-    ) {
+    ) -> Option<ReplyAttr> {
         bump(&self.counters.setattr);
         let result = self.writable(ino).and_then(|(_, ws, local)| {
             if uid.is_some_and(|u| u != self.stat.uid) || gid.is_some_and(|g| g != self.stat.gid) {
                 return Err(Errno::EPERM);
             }
-            ws.setattr(
+            let obj = ws.setattr(
                 &self.store,
                 local,
                 mode,
@@ -659,41 +701,54 @@ impl Core {
                 atime.map(time),
                 mtime.map(time),
             )?;
-            self.attr(ino.0)
+            self.obj_attr(ino.0, &obj)
         });
-        reply_attr(result, reply)
+        unless_parked(reply, |reply| reply_attr(result, reply))
     }
 
-    fn mkdir_now(&self, parent: INodeNo, name: &OsStr, mode: u32, umask: u32, reply: ReplyEntry) {
+    fn mkdir_now(
+        &self,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        reply: ReplyEntry,
+    ) -> Option<ReplyEntry> {
         bump(&self.counters.create);
         let result = self.new_entry(parent, |ws, local| {
             ws.mkdir(&self.store, local, name.as_bytes(), mode & !umask)
         });
-        reply_entry(result, reply)
+        unless_parked(reply, |reply| reply_entry(result, reply))
     }
 
-    fn unlink_now(&self, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+    fn unlink_now(&self, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) -> Option<ReplyEmpty> {
         bump(&self.counters.remove);
         let result = self
             .writable(parent)
             .and_then(|(_, ws, local)| ws.unlink(&self.store, local, name.as_bytes()));
-        reply_empty(result, reply)
+        unless_parked(reply, |reply| reply_empty(result, reply))
     }
 
-    fn rmdir_now(&self, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+    fn rmdir_now(&self, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) -> Option<ReplyEmpty> {
         bump(&self.counters.remove);
         let result = self
             .writable(parent)
             .and_then(|(_, ws, local)| ws.rmdir(&self.store, local, name.as_bytes()));
-        reply_empty(result, reply)
+        unless_parked(reply, |reply| reply_empty(result, reply))
     }
 
-    fn symlink_now(&self, parent: INodeNo, link_name: &OsStr, target: &Path, reply: ReplyEntry) {
+    fn symlink_now(
+        &self,
+        parent: INodeNo,
+        link_name: &OsStr,
+        target: &Path,
+        reply: ReplyEntry,
+    ) -> Option<ReplyEntry> {
         bump(&self.counters.create);
         let result = self.new_entry(parent, |ws, local| {
             ws.symlink(&self.store, local, link_name.as_bytes(), target)
         });
-        reply_entry(result, reply)
+        unless_parked(reply, |reply| reply_entry(result, reply))
     }
 
     fn rename_now(
@@ -704,7 +759,7 @@ impl Core {
         newname: &OsStr,
         flags: RenameFlags,
         reply: ReplyEmpty,
-    ) {
+    ) -> Option<ReplyEmpty> {
         bump(&self.counters.rename);
         let result = (|| {
             if flags.contains(RenameFlags::RENAME_EXCHANGE) {
@@ -725,35 +780,45 @@ impl Core {
                 noreplace,
             )
         })();
-        reply_empty(result, reply)
+        unless_parked(reply, |reply| reply_empty(result, reply))
     }
 
-    fn open_now(&self, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+    fn open_now(&self, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) -> Option<ReplyOpen> {
         bump(&self.counters.open);
         if flags.0 & libc::O_ACCMODE != libc::O_RDONLY
             && let Err(e) = self.writable(ino)
         {
-            return reply.error(e);
+            reply.error(e);
+            return None;
         }
         if self.no_open {
             // The kernel stops sending opens (and releases) after the first ENOSYS.
-            return reply.error(Errno::ENOSYS);
+            reply.error(Errno::ENOSYS);
+            return None;
         }
-        match self.is_file(ino) {
+        let file = self.is_file(ino);
+        unless_parked(reply, |reply| match file {
             // Content is loaded lazily on the first read; with FOPEN_KEEP_CACHE later
             // opens of the same file are served from the kernel page cache.
             Ok(true) => reply.opened(FileHandle(0), FopenFlags::FOPEN_KEEP_CACHE),
             Ok(false) => reply.error(Errno::EISDIR),
             Err(e) => reply.error(e),
-        }
+        })
     }
 
-    fn create_now(&self, parent: INodeNo, name: &OsStr, mode: u32, umask: u32, reply: ReplyCreate) {
+    fn create_now(
+        &self,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        reply: ReplyCreate,
+    ) -> Option<ReplyCreate> {
         bump(&self.counters.create);
         let result = self.new_entry(parent, |ws, local| {
             ws.create(&self.store, local, name.as_bytes(), mode & !umask)
         });
-        match result {
+        unless_parked(reply, |reply| match result {
             // No file handles: reads and writes are addressed by inode.
             Ok(attr) => reply.created(
                 &IMMUTABLE_TTL,
@@ -763,7 +828,7 @@ impl Core {
                 FopenFlags::empty(),
             ),
             Err(e) => reply.error(e),
-        }
+        })
     }
 
     /// A blob not cached of `INLINE_BYTES` or more, outside views, loads on a
@@ -771,17 +836,27 @@ impl Core {
     /// another replies where that load ends (`ContentCache::read`), holding
     /// its view until then. The request thread serves other requests
     /// meanwhile.
-    fn read_now(&self, ino: INodeNo, offset: u64, size: u32, reply: ReplyData) {
+    fn read_now(
+        &self,
+        ino: INodeNo,
+        offset: u64,
+        size: u32,
+        reply: ReplyData,
+    ) -> Option<ReplyData> {
         bump(&self.counters.read);
         let view = self.view_of(ino.0);
         let serving = view.as_deref().map(ViewDir::reading);
         let timer = IoTimer::start(&self.counters);
+        let content = self.content(ino, offset, size);
+        if workspace::parks() {
+            return Some(reply);
+        }
         let whole = move |data: &[u8], reply: ReplyData| {
             let start = (offset as usize).min(data.len());
             let end = start.saturating_add(size as usize).min(data.len());
             reply.data(&data[start..end]);
         };
-        match self.content(ino, offset, size) {
+        match content {
             Ok(Content::Whole(data)) => whole(&data, reply),
             Ok(Content::Range(data)) => reply.data(&data),
             Ok(Content::Blob(key, file_id)) => {
@@ -808,20 +883,28 @@ impl Core {
             }
             Err(e) => reply.error(e),
         }
+        None
     }
 
-    fn write_now(&self, ino: INodeNo, offset: u64, data: &[u8], reply: ReplyWrite) {
+    fn write_now(
+        &self,
+        ino: INodeNo,
+        offset: u64,
+        data: &[u8],
+        reply: ReplyWrite,
+    ) -> Option<ReplyWrite> {
         bump(&self.counters.write);
         let result = self
             .writable(ino)
             .and_then(|(_, ws, local)| ws.write(&self.store, local, offset, data));
-        match result {
+        unless_parked(reply, |reply| match result {
             Ok(n) => reply.written(n),
             Err(e) => reply.error(e),
-        }
+        })
     }
 
-    fn fsync_now(&self, ino: INodeNo, reply: ReplyEmpty) {
+    /// On a sync thread (`syncs`), or parked on its workspace.
+    fn fsync_now(&self, ino: INodeNo, reply: ReplyEmpty) -> Option<ReplyEmpty> {
         let result = match self.ws_entry(ino.0) {
             Some((ws, local)) => ws.fsync(&self.store, local),
             // Being removed: not synced.
@@ -830,21 +913,29 @@ impl Core {
             }
             None => Ok(()), // snapshot content is in git already
         };
-        reply_empty(result, reply)
+        unless_parked(reply, |reply| reply_empty(result, reply))
     }
 
     /// Answers the lookup here, unless it would open something (`WOULD_OPEN`):
-    /// then on an open thread (`fs::opens`), which may fetch.
-    fn lookup_or_open(self: &Arc<Self>, parent: INodeNo, name: OsString, reply: ReplyEntry) {
+    /// then on an open thread (`fs::opens`), which may fetch. Its reply back
+    /// if it stopped to park (`workspace::parks`).
+    fn lookup_or_open(
+        self: &Arc<Self>,
+        parent: INodeNo,
+        name: &OsStr,
+        reply: ReplyEntry,
+    ) -> Option<ReplyEntry> {
         bump(&self.counters.lookup);
-        let Some(reply) = self.lookup_now(parent, &name, reply, false) else {
-            return;
-        };
+        let reply = self.lookup_now(parent, name, reply, false)?;
+        if workspace::parks() {
+            return Some(reply);
+        }
         // One open per name: a namespace's inode stands for its path.
         let key = format!("{}/{}", parent.0, name.to_string_lossy());
-        let core = Arc::clone(self);
+        let (core, name) = (Arc::clone(self), name.to_owned());
         let open = move || core.lookup_opening(parent, &name, reply);
         self.opens.run(key, Box::new(open));
+        None
     }
 
     /// `lookup_now` on an open thread: nothing opens once unmounting started.
@@ -858,7 +949,8 @@ impl Core {
     }
 
     /// Answers the lookup; without `open`, returns its reply where it would
-    /// open something (`WOULD_OPEN`); with `open`, always None.
+    /// open something (`WOULD_OPEN`), or it stopped to park
+    /// (`workspace::parks`); with `open`, always None.
     fn lookup_now(
         &self,
         parent: INodeNo,
@@ -880,7 +972,7 @@ impl Core {
         let result = self.lookup_attr(parent, name.as_bytes(), open);
         // Only `resolve` says so: in the root and namespace directories (an
         // EAGAIN elsewhere is an error).
-        if names_dir && !open && result == Err(WOULD_OPEN) {
+        if (names_dir && !open && result == Err(WOULD_OPEN)) || workspace::parks() {
             return Some(reply);
         }
         // The lookup opened a snapshot or workspace, or a namespace on the
@@ -910,37 +1002,51 @@ impl Core {
         None
     }
 
-    fn getattr_now(&self, ino: INodeNo, reply: ReplyAttr) {
+    fn getattr_now(&self, ino: INodeNo, reply: ReplyAttr) -> Option<ReplyAttr> {
         bump(&self.counters.getattr);
         let view = self.view_of(ino.0);
         let _serving = view.as_deref().map(ViewDir::serving);
-        reply_attr(self.attr(ino.0), reply)
+        let result = self.attr(ino.0);
+        unless_parked(reply, |reply| reply_attr(result, reply))
     }
 
-    fn readlink_now(&self, ino: INodeNo, reply: ReplyData) {
+    fn readlink_now(&self, ino: INodeNo, reply: ReplyData) -> Option<ReplyData> {
         bump(&self.counters.readlink);
         let view = self.view_of(ino.0);
         let _serving = view.as_deref().map(ViewDir::serving);
-        match self.link_target(ino) {
+        let result = self.link_target(ino);
+        unless_parked(reply, |reply| match result {
             Ok(data) => reply.data(&data),
             Err(e) => reply.error(e),
-        }
+        })
     }
 
-    fn readdir_now(&self, ino: INodeNo, offset: u64, mut reply: ReplyDirectory) {
+    // A listing stops to park before adding anything: `Workspace::page`
+    // takes the lock first.
+    fn readdir_now(
+        &self,
+        ino: INodeNo,
+        offset: u64,
+        mut reply: ReplyDirectory,
+    ) -> Option<ReplyDirectory> {
         bump(&self.counters.readdir);
         let view = self.view_of(ino.0);
         let _serving = view.as_deref().map(ViewDir::serving);
         let result = self.for_each_entry(ino, offset, false, |next, child, name, attr| {
             reply.add(INodeNo(child), next, attr.kind, OsStr::from_bytes(name))
         });
-        match result {
+        unless_parked(reply, |reply| match result {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(e),
-        }
+        })
     }
 
-    fn readdirplus_now(&self, ino: INodeNo, offset: u64, mut reply: ReplyDirectoryPlus) {
+    fn readdirplus_now(
+        &self,
+        ino: INodeNo,
+        offset: u64,
+        mut reply: ReplyDirectoryPlus,
+    ) -> Option<ReplyDirectoryPlus> {
         bump(&self.counters.readdir);
         let view = self.view_of(ino.0);
         let _serving = view.as_deref().map(ViewDir::serving);
@@ -954,31 +1060,37 @@ impl Core {
                 Generation(0),
             )
         });
-        match result {
+        unless_parked(reply, |reply| match result {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(e),
-        }
-    }
-}
-
-impl GitFold {
-    /// Runs `job` now, or parks it while the workspace inode `ino` is in is
-    /// busy (see `workspace::waits`).
-    fn admit(&self, ino: u64, job: impl FnOnce(&Arc<Core>) + Send + 'static) {
-        match self.workspace_of(ino) {
-            Some(ws) => match ws.admission() {
-                workspace::Admission::Now(_place) => job(&self.core),
-                workspace::Admission::Park => {
-                    let core = Arc::clone(&self.core);
-                    ws.park(Box::new(move || job(&core)));
-                }
-            },
-            None => job(&self.core),
-        }
+        })
     }
 }
 
 impl Core {
+    /// Runs request `job` with its `reply` inline, or parks it on the
+    /// workspace inode `ino` is in if it stops where it would wait (`job`
+    /// gives its reply back; see `workspace::waits`). Parked, it runs again
+    /// from the start on the workspace's thread.
+    fn admit<R: Send + 'static>(
+        self: &Arc<Self>,
+        ino: u64,
+        reply: R,
+        job: impl Fn(&Arc<Core>, R) -> Option<R> + Send + 'static,
+    ) {
+        let Some(ws) = self.workspace_of(ino) else {
+            job(self, reply); // parks only in a workspace
+            return;
+        };
+        let Some(reply) = workspace::inline(|| job(self, reply)) else {
+            return;
+        };
+        let core = Arc::clone(self);
+        ws.park(Box::new(move || {
+            job(&core, reply); // waits there: never gives its reply back
+        }));
+    }
+
     /// The workspace inode `ino` is in, if any.
     fn workspace_of(&self, ino: u64) -> Option<Arc<Workspace>> {
         match inode::decode(ino)? {

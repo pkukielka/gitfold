@@ -19,6 +19,7 @@ use fuser::Errno;
 use gix::objs::tree::EntryKind;
 
 use super::times::shown_mtime;
+use super::waits::{PARK_AFTER, may_park, would_block};
 use super::{Layers, ListEntry, Obj, Workspace};
 use crate::fsutil::{self, not_found};
 use crate::git;
@@ -136,6 +137,7 @@ impl Workspace {
     /// Copies a lower file to upper (unless it is there already), so it can be
     /// modified. With `truncate`, creates it empty instead of copying content.
     /// Returns whether anything was copied (a structural change for listings).
+    /// Copying content never runs on a request thread (`would_block`).
     fn copy_up(
         &self,
         store: &Store,
@@ -148,12 +150,21 @@ impl Workspace {
         }
         // Writers hold `layers` shared; two of them copying up the same file could
         // otherwise rename a fresh copy over the other's first write.
-        let _copying = self.copy_lock.lock();
+        let _copying = match may_park() {
+            true => self
+                .copy_lock
+                .try_lock_for(PARK_AFTER)
+                .ok_or_else(would_block)?,
+            false => self.copy_lock.lock(),
+        };
         let file_id = match self.resolve_in(store, layers, path)? {
             Obj::Upper(_) => return Ok(false),
             Obj::LowerFile { file_id, .. } => file_id,
             Obj::LowerDir => return self.ensure_upper_dir(path).map(|()| true),
         };
+        if !truncate && may_park() {
+            return Err(would_block());
+        }
         self.copy_file(store, path, file_id, truncate, None)?;
         Ok(true)
     }
@@ -200,9 +211,8 @@ impl Workspace {
     }
 
     pub fn write(&self, store: &Store, local: u64, offset: u64, data: &[u8]) -> Result<u32, Errno> {
-        let layers = self.shared();
+        let layers = self.shared_or_park()?;
         let path = self.path(local)?;
-        self.touch(&path);
         // A copy-up turns a lower entry into an upper one, even if the write then
         // fails (listings stat upper entries when serving them, so plain writes
         // need no invalidation).
@@ -210,27 +220,39 @@ impl Workspace {
         let open = || self.open_upper(&upper, true);
         let file = match open() {
             Err(e) if not_found(&e) => {
-                if self.copy_up(store, &layers, &path, false)? {
+                let copied = self.copy_up(store, &layers, &path, false)?; // may stop
+                self.touch(&path);
+                if copied {
                     self.changed();
                 }
                 open()?
             }
-            file => file?,
+            file => {
+                self.touch(&path);
+                file?
+            }
         };
         file.write_all_at(data, offset)?;
         Ok(data.len() as u32)
     }
 
-    /// Flushes an upper file to stable storage (lower content is in git already).
+    /// Flushes an upper file to stable storage (lower content is in git
+    /// already). Off the request threads (`Core::syncs`: it waits for the
+    /// disk); parked as any request if the lock is taken (it opens the file
+    /// under it), but synced without it: the file, once open, is synced
+    /// whatever happens to its name.
     pub fn fsync(&self, store: &Store, local: u64) -> Result<(), Errno> {
-        let layers = self.shared();
-        let path = self.path(local)?;
-        if let Obj::Upper(meta) = self.resolve_in(store, &layers, &path)?
-            && meta.is_file()
-        {
-            self.open_upper(&self.upper_path(&path), false)?
-                .sync_all()?;
-        }
+        let file = {
+            let layers = self.read_or_park()?;
+            let path = self.path(local)?;
+            match self.resolve_in(store, &layers, &path)? {
+                Obj::Upper(meta) if meta.is_file() => {
+                    self.open_upper(&self.upper_path(&path), false)?
+                }
+                _ => return Ok(()),
+            }
+        };
+        file.sync_all()?;
         Ok(())
     }
 
@@ -242,14 +264,15 @@ impl Workspace {
         size: Option<u64>,
         atime: Option<SystemTime>,
         mtime: Option<SystemTime>,
-    ) -> Result<(), Errno> {
+    ) -> Result<Obj, Errno> {
         if mode.is_none() && size.is_none() && atime.is_none() && mtime.is_none() {
-            return Ok(());
+            return self.resolve_local(store, local);
         }
-        let layers = self.shared();
+        let layers = self.shared_or_park()?;
         let path = self.path(local)?;
+        let copied = self.copy_up(store, &layers, &path, size == Some(0))?; // may stop
         self.touch(&path);
-        if self.copy_up(store, &layers, &path, size == Some(0))? {
+        if copied {
             self.changed();
         }
         let target = self.upper_path(&path);
@@ -271,7 +294,7 @@ impl Workspace {
         if atime.is_some() || mtime.is_some() {
             fsutil::set_times(&target, atime, mtime)?;
         }
-        Ok(())
+        self.resolve_in(store, &layers, &path)
     }
 
     /// Validates a new entry `name` in `parent` (at `parent_path`); returns its path.
@@ -311,7 +334,7 @@ impl Workspace {
         name: &[u8],
         make: impl FnOnce(&Path) -> io::Result<Metadata>,
     ) -> Result<(u64, Obj), Errno> {
-        let mut layers = self.exclusive();
+        let mut layers = self.exclusive_or_park()?;
         let parent_path = self.path(parent)?;
         let path = self.new_entry_path(store, &layers, &parent_path, parent, name)?;
         let upper = self.upper_path(&path);
@@ -383,7 +406,7 @@ impl Workspace {
         if self.is_virtual(parent, name) {
             return Err(Errno::EPERM);
         }
-        let mut layers = self.exclusive();
+        let mut layers = self.exclusive_or_park()?;
         let path = join(&self.path(parent)?, name);
         let obj = self.resolve_in(store, &layers, &path)?;
         if obj.is_dir() != dir {
@@ -559,7 +582,7 @@ impl Workspace {
         if self.is_virtual(parent, name) || self.is_virtual(new_parent, new_name) {
             return Err(Errno::EPERM);
         }
-        let mut layers = self.exclusive();
+        let mut layers = self.exclusive_or_park()?;
         let src = join(&self.path(parent)?, name);
         let dst_parent = self.path(new_parent)?;
         let dst = join(&dst_parent, new_name);
@@ -590,7 +613,16 @@ impl Workspace {
             Err(e) if e == Errno::ENOENT => {}
             Err(e) => return Err(e),
         }
-        if src_obj.is_dir() && src_has_lower && !layers.markers.opaque.contains(&src) {
+        let materialize =
+            src_obj.is_dir() && src_has_lower && !layers.markers.opaque.contains(&src);
+        // Copies (a lower file's content, a directory's files) never run on a
+        // request thread: stopped here, before any change. (So is planning
+        // one, a walk of the directory's lower tree: a rename over the limits
+        // gets its EXDEV parked.)
+        if may_park() && (materialize || matches!(src_obj, Obj::LowerFile { .. })) {
+            return Err(would_block());
+        }
+        if materialize {
             self.materialize(store, &mut layers, &src)?;
         }
         if replace_lower_dir {

@@ -319,12 +319,14 @@ rm "$BW/probe"
 unmount_fs
 check "and summed up at unmount" logged "workspace big: [0-9]* requests waited over 1 s for the workspace"
 
-echo "== a busy workspace doesn't take every request thread"
-# Two request threads: from one blocked on a workspace on, requests to a busy
-# workspace are parked, answered later from a thread of its own.
-GITFOLD_TEST_MOVE_DELAY_MS=6000 mount_fs --threads 2
+echo "== a busy workspace takes no request thread"
+# One request thread: requests to a busy workspace park, answered later from a
+# thread of its own; none waits on the request thread.
+GITFOLD_TEST_MOVE_DELAY_MS=6000 mount_fs --threads 1
 ls "$W" >/dev/null                         # the other workspace, open
-echo v >>"$BW/bulk/f2"; BG commit -qam busy
+exec 3>"$BW/probe-sync"                    # a new file of big's, open before the move
+echo synced >&3                            # (untracked: the commit leaves it upper)
+echo v >>"$BW/bulk/f2"; BG commit -qam busy 3>&-   # nothing it leaves keeps fd 3
 sleep 2                                    # the move holds big's lock
 pids= started=$(date +%s%N)
 for i in $(seq 20 29); do                  # lookups there of names never seen:
@@ -339,11 +341,20 @@ for i in $(seq 35 39); do                  # and writes
     echo more >>"$BW/bulk2/f$i" &
     pids="$pids $!"
 done
+# And an fsync: parked as they are, holding neither a request nor a sync thread.
+(perl -MIO::Handle -e 'open(my $f, ">&=", 3) or die; $f->sync or die'; echo $? >"$T/synced") &
+pids="$pids $!"
 sleep 0.5
 t0=$(date +%s%N); echo x >"$W/probe-busy"; t1=$(date +%s%N)   # a create: reaches gitfold
 took=$(((t1 - t0) / 1000000))
 check "the other workspace answers meanwhile ($took ms)" test "$took" -lt 1000
+t0=$(date +%s%N)
+check "big's .git file too: it needs no lock" grep -q gitdir "$BW/.git"
+took=$((($(date +%s%N) - t0) / 1000000))
+check "at once ($took ms)" test "$took" -lt 1000
 wait $pids
+exec 3>&-
+eq "the fsync too, once it was free" 0 "$(cat "$T/synced")"
 waited=$((($(date +%s%N) - started) / 1000000))
 check "the lookups waited for big ($waited ms)" test "$waited" -ge 2000
 eq "and were answered (no such file) once it was free" "1 1 1 1 1 1 1 1 1 1" \
@@ -352,7 +363,7 @@ eq "the reads too" "30 31 32 33 34" "$(cat "$T"/read3? | tr '\n' ' ' | sed 's/ $
 eq "and the writes" "35 more|36 more|37 more|38 more|39 more" \
     "$(for i in $(seq 35 39); do cat "$BW/bulk2/f$i" | paste -sd' '; done | paste -sd'|')"
 BG checkout -q -- bulk2
-rm "$W/probe-busy"
+rm "$W/probe-busy" "$BW/probe-sync"
 for _ in $(seq 100); do big_base && break; sleep 0.1; done
 check "base follows" big_base
 unmount_fs
