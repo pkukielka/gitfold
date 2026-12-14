@@ -217,7 +217,7 @@ fn base_ref(cwd: &Path) -> Option<String> {
     managed.insert(0, PathBuf::from(MANAGED));
     // The main checkout: what holds the git common directory, the repository's
     // own work tree (not that of a worktree, a workspace's included).
-    let main = std::process::Command::new("git")
+    let main = crate::spawn::command("git")
         .arg("-C")
         .arg(cwd)
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])

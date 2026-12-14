@@ -9,7 +9,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
-use std::thread;
 use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
@@ -199,7 +198,7 @@ impl Watch {
 pub fn spawn(view: Weak<ViewDir>, ctx: Context, mut watch: Watch) {
     let name = format!("view {}", ctx.name);
     let mut walk = ctx.kind == Kind::Live;
-    let spawned = thread::Builder::new().name(name).spawn(move || {
+    let spawned = crate::spawn::thread(name, move || {
         loop {
             let Some(view) = view.upgrade() else { return };
             let woken = match view.rest.tick(INTERVAL) {

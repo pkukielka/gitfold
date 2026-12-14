@@ -28,7 +28,7 @@ pub fn run(rev: &str, threads: &[usize]) -> Result<()> {
         .sum::<Result<_>>()?;
     println!("{} blobs, {} MB", blobs.len(), total >> 20);
     for &n in threads {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(n).build()?;
+        let pool = crate::spawn::pool().num_threads(n).build()?;
         let started = Instant::now();
         let bytes: u64 = pool.install(|| {
             blobs

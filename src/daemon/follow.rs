@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -56,7 +56,7 @@ struct Seen {
 /// Starts the thread following the branches of `common_dir`, mounted with
 /// `workspaces` open.
 pub fn spawn(common_dir: PathBuf, workspaces: Arc<Workspaces>) {
-    let spawned = thread::Builder::new().name("follow".into()).spawn(move || {
+    let spawned = crate::spawn::thread("follow", move || {
         let mut seen = HashMap::new();
         let mut last_error = String::new();
         loop {
@@ -141,18 +141,19 @@ fn walk(
 /// A pipe of a child read to its end by a thread of its own (a full pipe
 /// would stop the child).
 fn drain<R: Read + Send + 'static>(mut from: R) -> thread::JoinHandle<String> {
-    thread::spawn(move || {
+    crate::spawn::thread("follow drain", move || {
         let mut text = String::new();
         let _ = from.read_to_string(&mut text);
         text
     })
+    .expect("a thread to read a child's output")
 }
 
 /// `gitfold parent BRANCH --update --auto` for `branch`, in a process
 /// group of its own (the git it runs killed with it after `TIMEOUT`): what
 /// it said, and whether it succeeded (a note) or not (a pause).
 fn run_update(common_dir: &Path, branch: &str) -> anyhow::Result<(String, bool)> {
-    let mut child = Command::new("/proc/self/exe")
+    let mut child = crate::spawn::command("/proc/self/exe")
         .arg("-C")
         .arg(common_dir)
         .args(["parent", branch, "--update", "--auto"])

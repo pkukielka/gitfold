@@ -19,6 +19,8 @@
 #   the slowest takes ~30 s) fails, showing what its processes wait on, and
 #   is killed (`watchdog`): a hang fails the run instead of holding it up.
 #   SECTION_TIMES=<file> appends each section's seconds and name there.
+# - MOUNT_FLAGS (word-split) go to every `mount_fs`, before its own: e.g.
+#   MOUNT_FLAGS=--io-uring runs the suites over io_uring rings.
 
 exec </dev/null
 ROOT=$(mktemp -d "/tmp/gf-$NAME.XXXXXX")
@@ -45,7 +47,8 @@ eq() { # description, expected, actual
 }
 
 mount_fs() {
-    "$REAL_BIN" mount --foreground "$@" "$REPO" "$MNT" >>"$LOG" 2>&1 &
+    # shellcheck disable=SC2086 # several flags
+    "$REAL_BIN" mount --foreground ${MOUNT_FLAGS:-} "$@" "$REPO" "$MNT" >>"$LOG" 2>&1 &
     PID=$!
     for _ in $(seq 100); do mountpoint -q "$MNT" && return; sleep 0.05; done
     echo "mount failed"; cat "$LOG"; exit 1

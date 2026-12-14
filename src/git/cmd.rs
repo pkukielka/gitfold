@@ -17,7 +17,7 @@ use anyhow::{Result, bail};
 
 /// `git --git-dir <git_dir>`, to add arguments to.
 pub fn command(git_dir: &Path) -> Command {
-    let mut command = Command::new("git");
+    let mut command = crate::spawn::command("git");
     command.arg("--git-dir").arg(git_dir);
     command
 }
@@ -31,7 +31,7 @@ pub struct Here(pub Option<(PathBuf, PathBuf)>);
 impl Here {
     /// `git`, to add arguments to.
     pub fn command(&self) -> Command {
-        let mut command = Command::new("git");
+        let mut command = crate::spawn::command("git");
         if let Some((git_dir, work_tree)) = &self.0 {
             command.arg("--git-dir").arg(git_dir);
             command.arg("--work-tree").arg(work_tree);
@@ -80,7 +80,8 @@ fn finish(command: &mut Command, args: &[&str], input: Option<Vec<u8>>) -> Resul
                 .spawn()?;
             let mut stdin = child.stdin.take().expect("piped");
             // A thread of its own: git may print before it has read it all.
-            let writer = std::thread::spawn(move || stdin.write_all(&input));
+            let writer = crate::spawn::thread("git stdin", move || stdin.write_all(&input))
+                .expect("a thread to write git's input");
             let out = child.wait_with_output()?;
             (out, writer.join().expect("the stdin writer"))
         }
@@ -132,7 +133,7 @@ pub fn in_other_worktree(git: &mut Command) -> Result<&mut Command> {
         Some(local) => local,
         None => {
             let args = ["rev-parse", "--local-env-vars"];
-            let out = output_of(&mut Command::new("git"), &args, None)?;
+            let out = output_of(&mut crate::spawn::command("git"), &args, None)?;
             let vars = String::from_utf8_lossy(&out)
                 .lines()
                 .map(String::from)
@@ -162,7 +163,7 @@ pub fn command_in_other(git_dir: &Path) -> Result<Command> {
 /// git run in worktree `dir` (a workspace), as in a shell there (see
 /// `in_other_worktree`).
 pub fn in_workspace(dir: &Path) -> Result<Command> {
-    let mut git = Command::new("git");
+    let mut git = crate::spawn::command("git");
     in_other_worktree(&mut git)?;
     git.current_dir(dir);
     Ok(git)

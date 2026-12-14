@@ -16,11 +16,12 @@ use std::io::ErrorKind;
 use std::io::Read;
 use std::os::fd::FromRawFd;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use anyhow::{Context, Result, bail};
 use log::{info, warn};
+
+use crate::spawn;
 
 /// Validates the mount point and returns its canonical path. The errors
 /// fusermount3 gives for these cases are misleading (a bare ENOENT, or
@@ -116,7 +117,7 @@ pub fn unmount_on_signal(mountpoint: PathBuf) {
         }
     }
     let mut signals = unsafe { fs::File::from_raw_fd(fds[0]) };
-    std::thread::spawn(move || {
+    spawn::thread("signals", move || {
         let mut signalled = false;
         loop {
             let mut byte = [0u8];
@@ -146,7 +147,8 @@ pub fn unmount_on_signal(mountpoint: PathBuf) {
                 Err(e) => warn!("{e:#}"),
             }
         }
-    });
+    })
+    .expect("a thread for signals");
 }
 
 /// Write end of the pipe `on_signal` reports to (see `unmount_on_signal`).
@@ -209,7 +211,7 @@ pub fn detach(mountpoint: &Path) -> Result<()> {
 
 /// Runs fusermount3, or FUSE 2's fusermount only if fusermount3 isn't installed.
 fn fusermount(args: &[&str], mountpoint: &Path) -> std::io::Result<std::process::Output> {
-    let run = |bin| Command::new(bin).args(args).arg(mountpoint).output();
+    let run = |bin| spawn::command(bin).args(args).arg(mountpoint).output();
     match run("fusermount3") {
         Err(e) if e.kind() == ErrorKind::NotFound => run("fusermount"),
         out => out,
@@ -228,7 +230,7 @@ pub fn is_stale(path: &Path) -> bool {
     };
     let (tx, rx) = std::sync::mpsc::channel();
     // No thread to ask from (out of resources): not known to be stale.
-    let asked = std::thread::Builder::new().spawn(move || {
+    let asked = spawn::thread("statfs", move || {
         let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
         // SAFETY: a valid C string, and a buffer statfs fills.
         let rc = unsafe { libc::statfs(path.as_ptr(), st.as_mut_ptr()) };

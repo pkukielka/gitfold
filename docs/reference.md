@@ -98,6 +98,7 @@ Options:
 
 | option | default | |
 |---|---|---|
+| `--io-uring` | off | Serve requests over FUSE-over-io_uring: a ring per CPU, each served by a thread on that CPU (`--threads` then doesn't apply). Needs Linux 6.14 or later with the fuse module's `enable_uring` parameter set, which takes root (`echo Y \| sudo tee /sys/module/fuse/parameters/enable_uring`, until the next reboot). Without it, the mount serves over `/dev/fuse` and logs a warning (`RUST_LOG=fuser=warn` shows why). Concurrent scans run faster; a single first scan takes 1-3% longer (`bench/RESULTS.md`). Experimental: once 32 requests from one CPU wait on a busy workspace or view, that CPU's other requests wait too, and the mount can hang (ARCHITECTURE.md, FUSE over io_uring). |
 | `--prewarm none\|meta\|content` | `meta` | After opening a snapshot, workspace or view, walk it in the background to fill kernel caches. `meta` makes the first `find`/`git status` fast; `content` also reads every file, so the first grep is fast too, at the cost of page cache equal to the tree size. The directory is usable while this runs (chromium: 0.70 s for a snapshot, 1.16 s for a workspace). |
 | `--prewarm-threads N` | 4 (or half the CPUs, if fewer) | Threads used by each prewarm walk. More only queue in the daemon. |
 | `--prewarm-walks N` | 2 | Walks running at once; walks of what is opened meanwhile wait their turn. |

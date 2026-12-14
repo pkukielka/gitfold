@@ -225,8 +225,9 @@ impl Parked {
     /// Starts a thread running the parked requests, counted in `running`.
     fn spawn(&self) -> std::io::Result<()> {
         let inner = Arc::clone(&self.0);
-        let thread = std::thread::Builder::new().name(self.0.thread.clone());
-        thread.spawn(move || as_state(Inline::Rerun, || inner.run()))?;
+        crate::spawn::thread(self.0.thread.clone(), move || {
+            as_state(Inline::Rerun, || inner.run())
+        })?;
         Ok(())
     }
 }

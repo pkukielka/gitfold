@@ -242,7 +242,7 @@ impl ContentCache {
         let cache = Self::untrimmed();
         // Weak, so the thread exits once the cache is dropped.
         let (blobs, activity) = (Arc::downgrade(&cache.blobs), cache.activity.clone());
-        std::thread::spawn(move || {
+        crate::spawn::thread("trimmer", move || {
             let (mut seen, mut trimmed) = (0, 0);
             loop {
                 std::thread::sleep(Duration::from_secs(2));
@@ -258,7 +258,8 @@ impl ContentCache {
                 }
                 seen = now;
             }
-        });
+        })
+        .expect("a thread for the cache trimmer");
         cache
     }
 
@@ -368,10 +369,7 @@ mod tests {
     }
 
     fn pool() -> rayon::ThreadPool {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
-            .build()
-            .unwrap()
+        crate::spawn::pool().num_threads(2).build().unwrap()
     }
 
     /// Reads `ino`, loaded by `load` (on `pool`, if any); returns its reply's
@@ -519,7 +517,7 @@ mod tests {
         let start = Barrier::new(8);
         std::thread::scope(|s| {
             for _ in 0..8 {
-                s.spawn(|| {
+                crate::spawn::scoped(s, "load", || {
                     start.wait();
                     let loads = loads.clone();
                     let load = move || {
@@ -528,7 +526,8 @@ mod tests {
                         blob(10)
                     };
                     get(&cache, 7, load).unwrap();
-                });
+                })
+                .unwrap();
             }
         });
         assert_eq!(loads.load(Ordering::Relaxed), 1);
@@ -623,10 +622,7 @@ mod tests {
     #[test]
     fn a_read_here_runs_a_queued_load_itself() {
         let cache = ContentCache::untrimmed();
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(1)
-            .build()
-            .unwrap();
+        let pool = crate::spawn::pool().num_threads(1).build().unwrap();
         // The pool's one thread busy: the load below stays queued.
         let (unblock, blocked) = mpsc::channel::<()>();
         pool.spawn(move || blocked.recv().unwrap());
