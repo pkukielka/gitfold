@@ -457,7 +457,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 [[package]]
 name = "fuser"
 version = "0.19.0"
-source = "git+https://github.com/pkukielka/fuser?rev=c880590c3c1f83b0f1d76c3d47198c1956f55f76#c880590c3c1f83b0f1d76c3d47198c1956f55f76"
+source = "git+https://github.com/pkukielka/fuser?rev=b5754dbca6945442b5fdaf204a38e941a2d2155a#b5754dbca6945442b5fdaf204a38e941a2d2155a"
 dependencies = [
  "bitflags 2.13.2",
  "io-uring",

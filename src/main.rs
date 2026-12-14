@@ -253,8 +253,13 @@ fn run() -> Result<i32> {
     // returned to the OS (~600 MB retained after one pass over chromium). A fixed
     // threshold keeps large buffers mmapped, so freeing them returns the memory.
     unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024) };
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,fuser=error"))
-        .init();
+    // fuser's own warnings only where they say why io_uring isn't used or a
+    // ring stopped growing (its others are noise here).
+    env_logger::Builder::from_env(
+        env_logger::Env::default()
+            .default_filter_or("info,fuser=error,fuser::session=warn,fuser::uring=warn"),
+    )
+    .init();
     // Before any thread: what everything started gets (see `spawn`).
     spawn::init();
     let cli = Cli::parse();

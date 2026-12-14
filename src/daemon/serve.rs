@@ -23,15 +23,16 @@ use crate::prewarm::{self, Prewarm};
 /// Stated in `gitfold mount --help` (`cli::mount`) and docs/reference.md.
 const REQUEST_THREADS: usize = 6;
 
-/// Requests from one CPU in flight at once over io_uring (`--io-uring`):
-/// one held per request until it is answered, parked ones included (a
-/// waking view's, a busy workspace's), so fuser's 8 would let a few parked
-/// requests hold up the others of their CPU; the kernel queues what doesn't
-/// fit, on that CPU's ring only (a full ring can hang the mount:
-/// ARCHITECTURE.md, FUSE over io_uring). Each entry reserves `max_write`
+/// Entries a CPU's ring starts with over io_uring (`--io-uring`), one per
+/// request until it is answered, parked ones included; while requests are
+/// held, it grows (fuser's `io_uring_queue_max_depth`) up to `RING_MAX_DEPTH`
+/// (ARCHITECTURE.md, FUSE over io_uring). Each entry reserves `max_write`
 /// (1 MiB, `fs::GitFold::init`) of address space, made resident as large
 /// replies use it and kept so.
 const RING_DEPTH: u32 = 32;
+
+/// Held requests from one CPU past which its others wait.
+const RING_MAX_DEPTH: u32 = 1024;
 
 /// What `gitfold mount` says about the daemon (see its options there).
 pub struct Options {
@@ -109,6 +110,7 @@ pub fn run(options: Options) -> Result<()> {
         // lacks rings, serves on `request_threads`.
         config.io_uring_rings = Some(usize::MAX);
         config.io_uring_queue_depth = RING_DEPTH;
+        config.io_uring_queue_max_depth = Some(RING_MAX_DEPTH);
         config.io_uring_pin = true;
     }
     crate::spawn::global_pool();
@@ -136,12 +138,12 @@ pub fn run(options: Options) -> Result<()> {
     let session = fuser::Session::new(fs, &mountpoint, &config)?;
     if io_uring {
         // fuser falls back to /dev/fuse when the kernel has no rings, or setting
-        // them up fails (its own warning, with the reason: RUST_LOG=fuser=warn).
+        // them up fails (its own warning before this one gives the reason).
         match session.io_uring_rings() {
             0 => log::warn!(
                 "--io-uring: FUSE-over-io_uring unavailable (it needs Linux 6.14 or later, \
                  with /sys/module/fuse/parameters/enable_uring set to Y, and io_uring \
-                 allowed; RUST_LOG=fuser=warn shows why); serving over /dev/fuse"
+                 allowed); serving over /dev/fuse"
             ),
             n => log::info!("serving over io_uring: {n} rings"),
         }
