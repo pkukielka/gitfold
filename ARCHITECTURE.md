@@ -440,25 +440,13 @@ about 0.66 s on 24 threads (6.6 GB/s, `gitfold bench-read`).
 transport comes from a fork of fuser (pkukielka/fuser, from Skory/fuser; upstream
 has none), which falls back to `/dev/fuse` when the kernel offers no rings.
 There is a ring per CPU, each served by a thread pinned to that CPU: the kernel
-queues a request on the CPU that made it, so it is served there.
-
-A request keeps its ring entry until it is answered, parked ones included, and
-the kernel queues a request on its own CPU's ring and nowhere else: were all of
-a ring's entries held by requests waiting on a busy workspace, every other
-request from that CPU would wait too, for any path. So a ring starts with 32
-entries (`RING_DEPTH`) and grows (the fork's `io_uring_queue_max_depth`): when
-requests arriving leave fewer than 16 of its entries free of unanswered ones,
-it registers 32 more, up to 1024 (`RING_MAX_DEPTH`). A burst of more than 16
-arriving together grows it too, though answered at once. It grows before it runs out because an entry
-added later takes only new requests; those already queued are taken as entries
-are answered.
-
-`max_write` is 1 MiB, as large as the readahead, since every entry reserves
-that much address space. Entries keep the memory large replies touched: the
-first 32 on each of 24 CPUs can hold up to 768 MiB, and three concurrent scans
-of Chromium left the daemon 70-100 MB larger than over `/dev/fuse`. Entries a
-ring grew by stay, and are touched only while the ring is that busy; at 1024
-per CPU they could hold 24 GiB.
+queues a request on the CPU that made it, so it is served there. A ring holds up
+to 32 requests per CPU (`RING_DEPTH`), parked ones included, because a request
+holds its entry until it is answered. `max_write` is 1 MiB, as large as the
+readahead, since every entry reserves that much address space. Entries keep
+the memory large reads touched: 24 rings can hold up to 768 MiB, and three
+concurrent scans of Chromium left the daemon 70-100 MB larger than over
+`/dev/fuse`. A smaller `RING_DEPTH` would lower that bound.
 
 Pinned threads pass their one CPU on to what they start. Threads, pools and
 processes therefore start through `spawn`, which gives them back the CPU set
@@ -486,21 +474,16 @@ took 1-3% longer.
   every new one would have to remember. The lint makes forgetting a build error.
 - *On by default:* most kernels ship with `enable_uring` off, and the transport
   is new. The default may change once it has run longer.
-- *Limiting parked requests in gitfold:* a request takes its entry before
-  gitfold sees it, so gitfold can only answer it, park it or wait on the ring's
-  thread, and each keeps the entry. Nor can it spare the requests a busy
-  workspace waits on: they wait in the kernel, where gitfold doesn't see them.
-- *A deep fixed ring (128 or more):* only raises the threshold, and reserves
-  its address space on every CPU up front.
 
-**Limits:** past 1024 held requests from one CPU, the stall above returns. A
-burst larger than a ring's free entries waits in the kernel until a request
-from that CPU is answered. Requests waiting on an `@live` view's wake,
-which runs git through the mount, wait at most 5 s (`WAKE_WAIT`). fuser ignores
-FUSE_INTERRUPT, so a killed client's request keeps its entry until answered.
-A command started from a ring thread is forked rather than posix_spawned, which
-can fail under strict overcommit (`vm.overcommit_memory=2`) where posix_spawn
-would not.
+**Limits:** parked requests can fill a CPU's ring. The kernel queues a request
+on its CPU's ring and nowhere else, so once 32 requests from one CPU wait on a
+busy workspace or view, every later request from that CPU waits as well, for
+any path. If one of them is what the workspace waits on (a base move runs git
+through the mount), the mount hangs. `/dev/fuse` has no such limit: a parked
+request holds no thread. This has to be solved before io_uring could be the
+default. A command started from a ring thread is forked rather than
+posix_spawned, which can fail under strict overcommit (`vm.overcommit_memory=2`)
+where posix_spawn would not.
 
 ### Shared, content-addressed store
 

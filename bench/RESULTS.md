@@ -1093,11 +1093,6 @@ thread's differ), in the same column order: none 2654 / 2745-3102 / 462 / 986-10
 1035 / 2278-2342 / 4048; both 3174 / 3466-3816 / 980 / 1634-1914 / 3970. The single cold
 scan now took 1% longer over io_uring, and the rest kept their order.
 
-Again with rings that grow (32 entries to start, up to 1024 while requests are held): none
-2698 / 2910-3259 / 467 / 959-1009 / 3944; `--io-uring` 2722 / 2575-2933 / 445 / 803-951 /
-3937. The same as with fixed rings: a single cold scan 1% longer, the slowest of three at
-once 10% sooner cold and 6% sooner warm.
-
 Memory: each ring entry holds a buffer of `max_write` (1 MiB), so 24 rings of 32 entries
 can hold 768 MiB once large reads have touched them all. After three concurrent `rg` the
 daemon's anonymous RSS was 424-439 MB over io_uring against 350-731 MB over `/dev/fuse`;
