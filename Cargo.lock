@@ -457,10 +457,10 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 [[package]]
 name = "fuser"
 version = "0.19.0"
-source = "git+https://github.com/pkukielka/fuser?rev=b5754dbca6945442b5fdaf204a38e941a2d2155a#b5754dbca6945442b5fdaf204a38e941a2d2155a"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "94a147f6d231dc1eddfe6e2ad35d6c3676a5bd6776d3975c8703ea4679f90cc3"
 dependencies = [
  "bitflags 2.13.2",
- "io-uring",
  "libc",
  "log",
  "memchr",
@@ -498,7 +498,6 @@ dependencies = [
  "imara-diff",
  "libc",
  "log",
- "nix",
  "parking_lot",
  "rable",
  "rayon",
@@ -1349,17 +1348,6 @@ checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.1",
-]
-
-[[package]]
-name = "io-uring"
-version = "0.7.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42a8b27af47f173c8ccb750868620435d2afc8190ca314356f9dc29470274123"
-dependencies = [
- "bitflags 2.13.2",
- "cfg-if",
- "libc",
 ]
 
 [[package]]

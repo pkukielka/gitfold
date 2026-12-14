@@ -11,7 +11,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -297,7 +297,7 @@ fn launch(walks: Vec<(u64, Walk)>) {
         }
         // This very binary, even if the file was replaced since (a rebuild
         // while mounted), under the name `stop_below` looks for.
-        let mut command = crate::spawn::command("/proc/self/exe");
+        let mut command = Command::new("/proc/self/exe");
         command.arg0("gitfold");
         command
             .arg("prewarm-walk")
@@ -346,7 +346,9 @@ fn launch(walks: Vec<(u64, Walk)>) {
         // next one starts. Without a thread (the system refuses one: process
         // limits, memory), it is stopped now, rather than panicking in a FUSE
         // request or the control thread and leaving its slot taken.
-        let reaper = crate::spawn::thread("prewarm reaper", move || reap(child, id));
+        let reaper = std::thread::Builder::new()
+            .name("prewarm reaper".into())
+            .spawn(move || reap(child, id));
         if let Err(e) = reaper {
             warn!("prewarm walker {pid}: no thread to reap it ({e}); stopping it");
             let pid = pid as libc::pid_t;
@@ -432,22 +434,24 @@ pub fn stop_for_unmount(mountpoint: PathBuf) {
         .ok()
         .and_then(|s| s.parse().ok())
         .map_or(RESUME_AFTER, Duration::from_secs);
-    let lease = crate::spawn::thread("prewarm lease", move || {
-        std::thread::sleep(after);
-        if ours.is_none() || device(&mountpoint) != ours {
-            return;
-        }
-        let mut walks = WALKS.lock();
-        if walks.stopped && walks.stops == stop {
-            let next = restart(&mut walks);
-            drop(walks);
-            info!(
-                "prewarm resumed: still mounted {} s after an unmount stopped it",
-                after.as_secs()
-            );
-            launch(next);
-        }
-    });
+    let lease = std::thread::Builder::new()
+        .name("prewarm lease".into())
+        .spawn(move || {
+            std::thread::sleep(after);
+            if ours.is_none() || device(&mountpoint) != ours {
+                return;
+            }
+            let mut walks = WALKS.lock();
+            if walks.stopped && walks.stops == stop {
+                let next = restart(&mut walks);
+                drop(walks);
+                info!(
+                    "prewarm resumed: still mounted {} s after an unmount stopped it",
+                    after.as_secs()
+                );
+                launch(next);
+            }
+        });
     if let Err(e) = lease {
         warn!("prewarm stays stopped until an unmount fails: no thread to resume it ({e})");
     }
@@ -591,7 +595,7 @@ fn terminate(walkers: &[Walker]) {
 
 /// `gitfold prewarm-walk`: walks `root` (see `visit`) and logs what it saw.
 pub fn run(root: PathBuf, mode: Prewarm, threads: usize) -> anyhow::Result<()> {
-    let pool = crate::spawn::pool()
+    let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .thread_name(|i| format!("prewarm-{i}"))
         .build()?;
@@ -670,7 +674,7 @@ mod tests {
     /// exits; signalling it again after it was reaped reaches nothing.
     #[test]
     fn walker_signalled_through_its_pidfd() {
-        let mut child = crate::spawn::command("sleep").arg("30").spawn().unwrap();
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
         let walker = Walker::of(child.id());
         if walker.pidfd.is_none() {
             eprintln!("no pidfds here (kernel or sandbox): skipped");

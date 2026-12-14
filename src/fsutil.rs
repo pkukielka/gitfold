@@ -254,13 +254,12 @@ mod tests {
         let writers: Vec<_> = (0..8)
             .map(|i| {
                 let path = path.clone();
-                crate::spawn::thread(format!("writer {i}"), move || {
+                std::thread::spawn(move || {
                     for _ in 0..20 {
                         write_atomic(&path, format!("writer {i}\n").repeat(100).as_bytes())
                             .unwrap();
                     }
                 })
-                .unwrap()
             })
             .collect();
         for writer in writers {

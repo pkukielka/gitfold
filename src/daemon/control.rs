@@ -225,40 +225,42 @@ pub fn serve(
 ) -> Result<()> {
     let uid = unsafe { libc::getuid() };
     let handle = std::sync::Arc::new(handle);
-    crate::spawn::thread("control", move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else {
-                // Out of file descriptors, say: don't spin.
-                thread::sleep(Duration::from_millis(100));
-                continue;
-            };
-            if peer_uid(&stream) != Some(uid) {
-                warn!("control socket: refused a connection from another user");
-                continue;
-            }
-            let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
-            let mut bytes = Vec::new();
-            let request = match stream.read_to_end(&mut bytes) {
-                Ok(_) => Request::decode(&bytes),
-                Err(e) => Err(e.into()),
-            };
-            match request {
-                // On a thread of its own, so the requests that must not
-                // wait (`stop-prewarm`) don't wait behind it.
-                Ok(request) if request.is_long() => {
-                    let handle = handle.clone();
-                    let spawned = crate::spawn::thread("control request", move || {
-                        reply(&mut stream, handle(request))
-                    });
-                    if let Err(e) = spawned {
-                        warn!("control socket: no thread for a request: {e}");
-                    }
+    thread::Builder::new()
+        .name("control".into())
+        .spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    // Out of file descriptors, say: don't spin.
+                    thread::sleep(Duration::from_millis(100));
+                    continue;
+                };
+                if peer_uid(&stream) != Some(uid) {
+                    warn!("control socket: refused a connection from another user");
+                    continue;
                 }
-                Ok(request) => reply(&mut stream, handle(request)),
-                Err(e) => reply(&mut stream, Err(e)),
+                let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+                let mut bytes = Vec::new();
+                let request = match stream.read_to_end(&mut bytes) {
+                    Ok(_) => Request::decode(&bytes),
+                    Err(e) => Err(e.into()),
+                };
+                match request {
+                    // On a thread of its own, so the requests that must not
+                    // wait (`stop-prewarm`) don't wait behind it.
+                    Ok(request) if request.is_long() => {
+                        let handle = handle.clone();
+                        let spawned = thread::Builder::new()
+                            .name("control request".into())
+                            .spawn(move || reply(&mut stream, handle(request)));
+                        if let Err(e) = spawned {
+                            warn!("control socket: no thread for a request: {e}");
+                        }
+                    }
+                    Ok(request) => reply(&mut stream, handle(request)),
+                    Err(e) => reply(&mut stream, Err(e)),
+                }
             }
-        }
-    })?;
+        })?;
     Ok(())
 }
 

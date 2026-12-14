@@ -58,7 +58,9 @@ impl Counter {
         if !state.counting && state.counted.is_none_or(|at| at.elapsed() >= EVERY) {
             state.counting = true;
             let counter = Arc::clone(self);
-            let started = crate::spawn::thread("counts", move || counter.pass());
+            let started = std::thread::Builder::new()
+                .name("counts".into())
+                .spawn(move || counter.pass());
             if let Err(e) = started {
                 warn!("no thread to count changes for gitfold list: {e}");
                 state.counting = false;

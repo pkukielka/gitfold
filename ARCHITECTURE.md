@@ -137,7 +137,6 @@ Then, per request (`fs/workspace/`):
 | `src/fs/removal.rs` | removing a workspace or snapshot while mounted |
 | `src/store.rs` | shared tree tables, file ids, directory layout, index walk; what is at a path of a tree (`Lower`, `entry_at`) |
 | `src/append.rs` | `AppendVec`: the store's append-only vectors, read without locks |
-| `src/spawn.rs` | starting threads, pools and processes with the CPU set the program started with (pinned io_uring threads would pass on theirs) |
 | `src/state/mod.rs` | where a workspace's stored state is (`StateDir`: its id, state directory, registration and base pin; the files in it), ids, its base and branch files, paths below its root, paths meeting (`PathTree`), whether an upper file matches a stored one |
 | `src/state/markers.rs` | whiteouts and opaque markers, as an append-only log |
 | `src/state/reads.rs` | the read log's format (`gitfold overlaps`) |
@@ -432,75 +431,12 @@ about 0.66 s on 24 threads (6.6 GB/s, `gitfold bench-read`).
   is slow and memory-hungry on large repositories, and libgit2 bindings for Go
   are unmaintained. On monorepos the object database is the hot path, so that
   decided it for Rust + gitoxide.
-
-### FUSE over io_uring, opt-in
-
-**What:** `gitfold mount --io-uring` serves requests over FUSE-over-io_uring
-(Linux 6.14+, with the fuse module's `enable_uring` set, which takes root). The
-transport comes from a fork of fuser (pkukielka/fuser, from Skory/fuser; upstream
-has none), which falls back to `/dev/fuse` when the kernel offers no rings.
-There is a ring per CPU, each served by a thread pinned to that CPU: the kernel
-queues a request on the CPU that made it, so it is served there.
-
-A request keeps its ring entry until it is answered, parked ones included, and
-the kernel queues a request on its own CPU's ring and nowhere else: were all of
-a ring's entries held by requests waiting on a busy workspace, every other
-request from that CPU would wait too, for any path. So a ring starts with 32
-entries (`RING_DEPTH`) and grows (the fork's `io_uring_queue_max_depth`): when
-requests arriving leave fewer than 16 of its entries free of unanswered ones,
-it registers 32 more, up to 1024 (`RING_MAX_DEPTH`). A burst of more than 16
-arriving together grows it too, though answered at once. It grows before it runs out because an entry
-added later takes only new requests; those already queued are taken as entries
-are answered.
-
-`max_write` is 1 MiB, as large as the readahead, since every entry reserves
-that much address space. Entries keep the memory large replies touched: the
-first 32 on each of 24 CPUs can hold up to 768 MiB, and three concurrent scans
-of Chromium left the daemon 70-100 MB larger than over `/dev/fuse`. Entries a
-ring grew by stay, and are touched only while the ring is that busy; at 1024
-per CPU they could hold 24 GiB.
-
-Pinned threads pass their one CPU on to what they start. Threads, pools and
-processes therefore start through `spawn`, which gives them back the CPU set
-the program started with, and `clippy.toml` refuses the std and rayon calls it
-wraps. The global rayon pool is built through it before mounting, rather than
-by its first user. A process resets its CPU set only when started from a pinned
-thread: std starts a command that has a `pre_exec` by fork, not posix_spawn,
-which costs 3-11 ms in a daemon of 100-300 MB.
-
-**Why:** with `/dev/fuse`, every request thread reads from one queue, guarded
-by one lock per mount, and opens and releases add to it. Rings give each CPU its
-own queue. On Chromium (`bench/threads.sh 6`), concurrent and warm scans got
-faster. Of three `rg` at once, the slowest finished 2-4% sooner cold, or 9-12%
-with kernel opens on, and 6-9% sooner warm, or 17-18% with opens on (comparing
-the slowest scan in the two-run table, then in the third run). A single first scan
-took 1-3% longer.
-
-**Rejected:**
-
-- *Unpinned rings:* fuser spreads the CPUs' queues over fewer rings, but then a
-  ring thread serves several CPUs' requests in order, from another CPU. Six
-  rings made a first scan 21% slower than `/dev/fuse`, and 24 unpinned ones 8%
-  slower. Pinned, 24 took 2% longer.
-- *Resetting affinity where a thread starts, site by site:* about 40 sites, and
-  every new one would have to remember. The lint makes forgetting a build error.
-- *On by default:* most kernels ship with `enable_uring` off, and the transport
-  is new. The default may change once it has run longer.
-- *Limiting parked requests in gitfold:* a request takes its entry before
-  gitfold sees it, so gitfold can only answer it, park it or wait on the ring's
-  thread, and each keeps the entry. Nor can it spare the requests a busy
-  workspace waits on: they wait in the kernel, where gitfold doesn't see them.
-- *A deep fixed ring (128 or more):* only raises the threshold, and reserves
-  its address space on every CPU up front.
-
-**Limits:** past 1024 held requests from one CPU, the stall above returns. A
-burst larger than a ring's free entries waits in the kernel until a request
-from that CPU is answered. Requests waiting on an `@live` view's wake,
-which runs git through the mount, wait at most 5 s (`WAKE_WAIT`). fuser ignores
-FUSE_INTERRUPT, so a killed client's request keeps its entry until answered.
-A command started from a ring thread is forked rather than posix_spawned, which
-can fail under strict overcommit (`vm.overcommit_memory=2`) where posix_spawn
-would not.
+- *FUSE over io_uring (shipped in #97, removed):* a ring per CPU, from a fork of
+  fuser. It made three scans at once 6-10% faster, cold scans of ten workspaces
+  22% faster, and with kernel opens on, one scan 5% faster and several at once
+  15-50% (`bench/RESULTS.md`, 2026-12-14). Not enough for what it cost: a fuser fork to
+  maintain, root to turn on the kernel's `enable_uring`, and parked requests
+  holding ring entries, which needed rings that grow (#98).
 
 ### Shared, content-addressed store
 

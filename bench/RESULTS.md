@@ -1060,6 +1060,8 @@ the index build by ~10%. Unchecked reads didn't help, so the layout is the likel
 
 ## 2026-12-14, FUSE over io_uring (`--io-uring`)
 
+(Removed again the same day: ARCHITECTURE.md, FUSE, Rejected.)
+
 `bench/threads.sh ~/work/bench/chromium 6`, with `MOUNT_FLAGS` set as listed, on 24 CPUs,
 `enable_uring=Y`. Columns: cold-rg / cold-3rg / warm-rg / warm-3rg / cold-status.
 

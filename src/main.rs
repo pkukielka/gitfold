@@ -17,7 +17,6 @@ mod procs;
 mod refusal;
 mod settings;
 mod shell;
-mod spawn;
 mod state;
 mod store;
 #[cfg(test)]
@@ -253,15 +252,8 @@ fn run() -> Result<i32> {
     // returned to the OS (~600 MB retained after one pass over chromium). A fixed
     // threshold keeps large buffers mmapped, so freeing them returns the memory.
     unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024) };
-    // fuser's own warnings only where they say why io_uring isn't used or a
-    // ring stopped growing (its others are noise here).
-    env_logger::Builder::from_env(
-        env_logger::Env::default()
-            .default_filter_or("info,fuser=error,fuser::session=warn,fuser::uring=warn"),
-    )
-    .init();
-    // Before any thread: what everything started gets (see `spawn`).
-    spawn::init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,fuser=error"))
+        .init();
     let cli = Cli::parse();
     // As `git -C`: everything (relative paths too) as if started there.
     if let Some(dir) = &cli.dir {

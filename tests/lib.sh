@@ -20,7 +20,7 @@
 #   is killed (`watchdog`): a hang fails the run instead of holding it up.
 #   SECTION_TIMES=<file> appends each section's seconds and name there.
 # - MOUNT_FLAGS (word-split) go to every `mount_fs`, before its own: e.g.
-#   MOUNT_FLAGS=--io-uring runs the suites over io_uring rings.
+#   MOUNT_FLAGS=--kernel-open runs the suites with kernel opens on.
 
 exec </dev/null
 ROOT=$(mktemp -d "/tmp/gf-$NAME.XXXXXX")

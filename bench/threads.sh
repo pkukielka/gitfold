@@ -9,7 +9,7 @@
 #                then warm-status, git status again
 #   big-reads    an rg in @HEAD~1 while the 3 largest files are read
 # usage: bench/threads.sh <repo> <threads>...
-#   MOUNT_FLAGS (word-split) go to each mount, e.g. MOUNT_FLAGS=--io-uring.
+#   MOUNT_FLAGS (word-split) go to each mount, e.g. MOUNT_FLAGS=--kernel-open.
 set -uo pipefail
 # Absolute: the cleanup runs from `/`.
 BIN=$(realpath "$(dirname "$0")/../target/release/gitfold")
