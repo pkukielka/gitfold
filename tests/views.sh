@@ -211,6 +211,31 @@ eq "a resting @live view wakes current" "e2" "$(cat "$MNT/@live/api/ui.txt")"
 eq "a resting @committed view wakes current" "web2" "$(cat "$MNT/@committed/api/web.txt")"
 }
 
+resting_views_park() {
+commit_on api main a.txt=$'a\n'
+commit_on ui api $'ui.txt=ui\n'
+built_on ui api
+# git making a live tree takes 2 s: the wake is slow.
+mkdir "$T/slow"
+printf '#!/bin/sh\ncase " $* " in *" add -A "*) sleep 2 ;; esac\nexec %s "$@"\n' \
+    "$(command -v git)" >"$T/slow/git"
+chmod +x "$T/slow/git"
+# One request thread: a request waiting for the wake there would leave none
+# for git, which reads the workspace through the mount.
+PATH=$T/slow:$PATH GITFOLD_VIEW_REST_SECS=2 mount_fs --threads 1
+echo e1 >"$MNT/ui/ui.txt"
+check "awake: current" until_ok has "$MNT/@live/api/ui.txt" e1
+echo e2 >"$MNT/ui/ui.txt"
+sleep 5                                    # it rests
+cat "$MNT/@live/api/ui.txt" >"$T/woke" &   # wakes it: parked meanwhile
+pid=$!
+sleep 0.5
+s=$(date +%s%N); ls "$MNT/ui" >/dev/null; took=$(ms_since "$s")
+check "the mount answers meanwhile ($took ms)" test "$took" -lt 1000
+wait $pid
+eq "and the view wakes current, with one request thread" e2 "$(cat "$T/woke")"
+}
+
 live_trees_side_by_side() {
 commit_on api main a.txt=$'a\n'
 for b in ui web db; do commit_on "$b" api "$b.txt=$b"; built_on "$b" api; done
@@ -540,6 +565,7 @@ section "views: the root shows opened branches" root_shows_opened_branches
 section "views: refreshes under readers" refresh_under_readers
 section "views: @live, the workspaces as they are" live_views
 section "views: resting, and woken current" resting_views
+section "views: requests to a waking view park" resting_views_park
 section "views: @live makes its live trees side by side" live_trees_side_by_side
 section "views: a branch with unrelated history left out" unrelated_history
 section "views: garbage collection in a partial clone" gc_in_a_partial_clone

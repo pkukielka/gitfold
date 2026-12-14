@@ -102,7 +102,7 @@ Options:
 | `--prewarm-threads N` | 4 (or half the CPUs, if fewer) | Threads used by each prewarm walk. More only queue in the daemon. |
 | `--prewarm-walks N` | 2 | Walks running at once; walks of what is opened meanwhile wait their turn. |
 | `--track-reads` | off | Record the files Claude Code reads in workspaces, as the gitfold plugin's hook reports them (not gitfold-core's), for `gitfold overlaps`. A workspace's own setting wins (`gitfold track-reads`). |
-| `--threads N` | 6 (also for 0) | FUSE worker threads (uncached files of 16 KiB or more outside views decompress instead on a pool of one thread per CPU); at most half wait for a resting view to wake, git reads the workspaces through the rest (with 1, a first access doesn't wait). |
+| `--threads N` | 6 (also for 0) | FUSE worker threads (uncached files of 16 KiB or more outside views decompress instead on a pool of one thread per CPU). None waits on a busy workspace or for a resting view to wake: those requests park on threads of the workspace's or view's own. |
 
 A workspace can have its own prewarm mode, kept across remounts in the branch's
 git config: `gitfold branch <BRANCH> --prewarm none`, or `git config

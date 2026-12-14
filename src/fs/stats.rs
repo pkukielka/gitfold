@@ -33,9 +33,9 @@ pub struct Counters {
     max_inflight: AtomicU64,
 }
 
-/// Counts a request, once: not again when it runs parked (`workspace::rerun`).
+/// Counts a request, once: not again when it runs parked (`park::rerun`).
 pub fn bump(c: &AtomicU64) {
-    if !super::workspace::rerun() {
+    if !super::park::rerun() {
         c.fetch_add(1, Ordering::Relaxed);
     }
 }

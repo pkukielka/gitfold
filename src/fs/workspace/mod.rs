@@ -46,6 +46,7 @@ use gix::ObjectId;
 use parking_lot::{Mutex, RwLock};
 
 use crate::fs::offsets;
+use crate::fs::park::Parked;
 use crate::fs::views::Step;
 use crate::fsutil::not_found;
 use crate::git;
@@ -56,8 +57,7 @@ use crate::state::{self, StateDir, join};
 use crate::store::{Lower, Store};
 use nodes::Nodes;
 use times::{Stamp, Times};
-use waits::{Parked, Waits};
-pub use waits::{inline, parks, rerun};
+use waits::Waits;
 
 /// `local` of the virtual `.git` file in the workspace root.
 pub const GITFILE_LOCAL: u64 = inode::WS_LOCAL_MASK;
@@ -111,9 +111,9 @@ pub struct Workspace {
     layers: RwLock<Layers>,
     /// The waits for `layers` (see `waited`).
     waits: Waits,
-    /// Requests parked, to run in order on a thread of the workspace's own
-    /// (see `park`).
-    parked: Mutex<Parked>,
+    /// Its requests parked, to run in order on a thread of its own
+    /// (`fs::park`).
+    pub parked: Parked,
     nodes: Mutex<Nodes>,
     /// Serializes copy-ups, which writers do under a shared `layers`.
     copy_lock: Mutex<()>,
@@ -271,6 +271,10 @@ impl Workspace {
         // file can be written before the workspace exists.
         let gitfile = format!("gitdir: {}\n", state.admin.display()).into_bytes();
         let drops = rebase::read_drops(&state.drops())?;
+        let parked = Parked::new(
+            format!("workspace {}", state.branch),
+            format!("p {}", state.branch),
+        );
         Ok(Workspace {
             upper,
             task: None,
@@ -280,7 +284,7 @@ impl Workspace {
             gitfile: Arc::new(gitfile),
             layers: RwLock::new(layers),
             waits: Waits::default(),
-            parked: Mutex::default(),
+            parked,
             nodes: Mutex::new(Nodes::default()),
             copy_lock: Mutex::new(()),
             modes: RwLock::new(()),
