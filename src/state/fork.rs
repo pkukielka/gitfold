@@ -196,12 +196,9 @@ pub fn copy_state_dir(src: &StateDir, dst: &Path) -> Result<()> {
             Err(e) => return Err(e).with_context(|| format!("copying {name}")),
         }
     }
-    match fs::copy(src.index(), dst.join(INDEX)) {
-        Ok(_) => {}
-        // No registration (deleted since): the fork's first open writes one.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).context("copying the git index"),
-    }
+    // With its mtime, which git tells racily clean entries by. Missing: no
+    // registration (deleted since), the fork's first open writes one.
+    fsutil::copy_with_mtime(&src.index(), &dst.join(INDEX)).context("copying the git index")?;
     // Made when the workspace opens; a workspace never written to may lack it.
     // Under the workspace's lock (or unmounted): its unreadable files can be
     // lifted for the copy.

@@ -54,12 +54,17 @@ pub fn replace(path: &Path, data: &[u8]) -> io::Result<(fs::File, io::Result<()>
 }
 
 /// Moves file `src` to `dst`, durably: as `write_atomic`, for a file already
-/// written. Across filesystems, copied that way.
+/// written. Across filesystems, copied that way, with its mtime, as a rename
+/// keeps it.
 pub fn rename_synced(src: &Path, dst: &Path) -> io::Result<()> {
-    fs::File::open(src)?.sync_all()?;
+    let file = fs::File::open(src)?;
+    file.sync_all()?;
     match fs::rename(src, dst) {
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
-            write_atomic(dst, &fs::read(src)?)?;
+            let modified = file.metadata()?.modified()?;
+            let (copy, synced) = replace(dst, &fs::read(src)?)?;
+            copy.set_modified(modified)?;
+            synced?;
             fs::remove_file(src)
         }
         Err(e) => Err(e),
@@ -93,10 +98,12 @@ pub fn copy_with_mtime(from: &Path, to: &Path) -> io::Result<bool> {
         Err(e) if not_found(&e) => return Ok(false),
         Err(e) => return Err(e),
     };
-    let modified = from.metadata()?.modified()?;
+    let meta = from.metadata()?;
     let mut to = fs::File::create(to)?;
     io::copy(&mut from, &mut to)?;
-    to.set_modified(modified)?;
+    to.set_modified(meta.modified()?)?;
+    // And its mode, as `fs::copy` keeps it (a shared repository's group bits).
+    to.set_permissions(meta.permissions())?;
     Ok(true)
 }
 

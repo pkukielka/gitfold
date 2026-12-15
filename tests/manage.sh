@@ -330,6 +330,8 @@ eq "outside a workspace, -w asks for --from" yes "$(grep -q 'name the source wit
 unmount_fs
 R config branch.fk.gitfoldPrewarm none
 eq "fork unmounted" "created branch fk3 at fk, with its uncommitted changes; open it as <mountpoint>/fk3" "$("$BIN" -C "$REPO" branch -w --from fk fk3 2>&1)"
+eq "  its index keeps the source's mtime (git tells racily clean entries by it)" \
+    "$(stat -c %.9Y "$COMMON/worktrees/gitfold-ws-fk/index")" "$(stat -c %.9Y "$COMMON/worktrees/gitfold-ws-fk3/index")"
 eq "the prewarm mode comes along" none "$(R config --get branch.fk3.gitfoldPrewarm)"
 eq "the same changes" "$("$BIN" -C "$REPO" changes fk)" "$("$BIN" -C "$REPO" changes fk3 2>&1)"
 eq "unmounted, names with slashes" "created branch sl/z at sl/x, with its uncommitted changes; open it as <mountpoint>/sl/z" "$("$BIN" -C "$REPO" branch -w --from sl/x sl/z 2>&1)"
