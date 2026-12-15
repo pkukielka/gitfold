@@ -120,11 +120,16 @@ a million FUSE requests and more than a minute of the daemon's CPU.
 
 Read-only: files and directories have no write bits, so writes fail with
 `EACCES`; `chmod` and setting times (`touch -d`, `utimensat`) fail with
-`EROFS`. Each snapshotted commit is registered as a linked worktree under
-`<repo>/.git/worktrees/gitfold-<sha12>` (the first 12 hex digits of the commit)
-with a detached HEAD, so `git status`, `log`, `diff`, `show`, `blame` etc. work.
-Names that resolve to the same commit (`@HEAD` and `@<its sha>`) share one
-registration; `git worktree list` shows it once, under the first name opened.
+`EROFS`. Each snapshot is registered as a linked worktree under
+`<repo>/.git/worktrees/gitfold-@<rev>` (bytes other than letters, digits, `_`
+and `-` as `%XX`, so `@origin/main` is `gitfold-@origin%2Fmain`; a name over
+200 bytes is cut and ends in `+` and a hash of the rev) with a detached HEAD, so `git status`, `log`, `diff`, `show`, `blame` etc. work. Names
+that resolve to the same commit (`@HEAD` and `@<its sha>`) are registered
+separately, each with its own index (43 MB on Chromium), kept until
+`gitfold remove @<rev>` or `gitfold prune`. Registrations named after their commit
+(`gitfold-<sha12>`, before 0.7) are deleted when the repository is mounted,
+unless unlocked by hand (`git worktree unlock`; `git worktree prune` deletes
+those while unmounted).
 
 Git commands that write files (`checkout`, `reset --hard`, `stash`, merges) fail.
 Commands that only change `.git` (e.g. `commit`, `reset --soft`)
@@ -685,11 +690,11 @@ unmounted; later mounts reuse them.
 
 - `gitfold prune` deletes the snapshot registrations; snapshots are
   registered again when opened. It refuses while the repository is mounted.
-- `gitfold remove @<rev>` deletes one snapshot's registration
-  (unmounted: of what `<rev>` names now). While mounted it also closes the
-  snapshot (it leaves the mount root; opening it again registers it again), and
-  keeps the registration while another open name (`@main` and `@<its hash>`)
-  shows the same commit.
+- `gitfold remove @<rev>` deletes one snapshot's registration. While
+  mounted it also closes the snapshot (it leaves the mount root; opening it
+  again registers it again). Another name of the same commit keeps its own.
+  A name neither open nor registered is not found (exit 3), even if the rev
+  names a commit.
 - `gitfold remove <BRANCH>` deletes a workspace: its registration, its
   stored changes and its base ref. Its commits stay on the branch. It refuses if
   the workspace has uncommitted or staged changes (it lists them), or a git
@@ -728,10 +733,12 @@ then use the repository's absolute git directory (a relative one would make
 common=$(git -C <REPO> rev-parse --path-format=absolute --git-common-dir)
 ```
 
-Snapshot registrations only (keeps workspaces):
+Snapshot registrations only (keeps workspaces). This also deletes a worktree of
+your own whose name starts with `gitfold-@`; `gitfold prune` leaves those. Those
+made before 0.7, named `gitfold-` and 12 hex digits, are deleted at the next mount:
 
 ```
-rm -rf "$common"/worktrees/gitfold-[0-9a-f]*
+rm -rf "$common"/worktrees/gitfold-@*
 ```
 
 A workspace: its registration and its changes, together (deleting only one leaves

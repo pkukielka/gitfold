@@ -9,6 +9,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use gix::ObjectId;
 
 use super::status;
 use crate::git::{self, worktree};
@@ -92,30 +93,48 @@ pub fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Deletes the registration of the snapshot of `commit` (named `@<rev>`)
-/// unless `in_use` (another open name shows it); returns what was done. With
-/// `dry_run`, only says what it would do.
+/// Deletes the registration of snapshot `@<rev>`; returns what was done. With
+/// `dry_run`, only says what it would do. Without one of its own name, the
+/// one of its commit made before 0.7 is removed. Refused (not found) if it is
+/// neither `open` (the commit it shows) nor registered; a registered one is
+/// removed even if the rev names nothing any more.
 pub fn remove_snapshot_registration(
     common_dir: &Path,
     rev: &str,
-    commit: &gix::ObjectId,
-    in_use: bool,
     dry_run: bool,
+    open: Option<&ObjectId>,
 ) -> Result<String> {
-    let admin = worktree::snapshot_admin_dir(common_dir, commit);
-    Ok(match (dry_run, in_use, admin.exists()) {
-        (true, true, _) => format!(
-            "@{rev} can be removed; its registration would stay: another open snapshot shows {commit}"
-        ),
-        (false, true, _) => {
-            format!("the registration of @{rev} stays: another open snapshot shows {commit}")
+    let admin = match worktree::snapshot_registration(common_dir, rev)? {
+        Some(admin) => Some(admin),
+        // Named after its commit, as before 0.7 (not yet mounted since): the
+        // one it shows if open (the rev may have moved since).
+        None => {
+            let commit = match open {
+                Some(commit) => *commit,
+                None => match git::resolve(rev) {
+                    Ok(commit) => commit.id,
+                    Err(e) => {
+                        let e = format!("no snapshot @{rev}: {e:#}");
+                        return Err(Refusal::NotFound.error(e));
+                    }
+                },
+            };
+            worktree::old_snapshot_registration(common_dir, &commit)
         }
-        (true, false, true) => format!("@{rev} can be removed, with its registration"),
-        (false, false, true) => {
-            remove_dir(&admin)?;
+    };
+    Ok(match (dry_run, admin) {
+        (true, Some(_)) => format!("@{rev} can be removed, with its registration"),
+        (false, Some(admin)) => {
+            worktree::remove_snapshot_admin(&admin)
+                .with_context(|| format!("removing {}", admin.display()))?;
             format!("removed the registration of snapshot @{rev}")
         }
-        (_, false, false) => format!("no registration of snapshot @{rev} ({commit}) to remove"),
+        // Open: it is closed, the registration deleted by hand.
+        (_, None) if open.is_some() => format!("no registration of snapshot @{rev} to remove"),
+        (_, None) => {
+            let e = format!("no snapshot @{rev}: not open, nothing registered");
+            return Err(Refusal::NotFound.error(e));
+        }
     })
 }
 

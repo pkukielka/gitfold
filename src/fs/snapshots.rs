@@ -7,7 +7,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use fuser::Errno;
 use gix::ObjectId;
@@ -20,13 +20,11 @@ use crate::git::worktree;
 use crate::git::{self, Commit};
 use crate::inode;
 use crate::prewarm::{self, Prewarm};
-use crate::refusal::Refusal;
 use crate::store::{DirRec, Store};
 
 /// One root entry. Every name gets its own slot, and so its own directory
-/// inodes, since a directory can't have two parents in the kernel. Names that
-/// resolve to the same commit share `dirs` and the worktree registration.
-#[derive(Clone)]
+/// inodes, since a directory can't have two parents in the kernel, and its own
+/// worktree registration. Names that resolve to the same commit share `dirs`.
 pub struct Snapshot {
     commit: ObjectId,
     /// Content of the virtual `.git` file in the snapshot root.
@@ -107,25 +105,6 @@ impl Snapshots {
         self.get(slot).ok().map(|s| s.commit)
     }
 
-    /// How many open names show `commit`.
-    pub fn open_names_of(&self, commit: &ObjectId) -> usize {
-        let open: Vec<u32> = self
-            .root
-            .lock()
-            .names
-            .iter()
-            .map(|(_, slot)| *slot)
-            .collect();
-        let list = self.list.read();
-        (open.iter())
-            .filter(|&&slot| {
-                list[slot as usize]
-                    .as_ref()
-                    .is_some_and(|s| s.commit == *commit)
-            })
-            .count()
-    }
-
     /// Walks open snapshot `name` (see `prewarm`) again.
     pub fn prewarm(&self, name: &[u8]) {
         if self.existing(name).is_some() {
@@ -140,18 +119,16 @@ impl Snapshots {
     }
 
     /// Removes snapshot `name` (`@<rev>`), then calls
-    /// `remove_registration(commit, shared)`: its commit (if not open, what
-    /// `resolve()` gives), and whether another open name shows that commit. An
-    /// open one leaves the root first, then `refuse_if_used()` may refuse; its
-    /// inodes stay valid until all succeeded, and it is put back if not. No
-    /// snapshot is opened meanwhile. Returns `remove_registration`'s result
-    /// and whether it was open.
+    /// `remove_registration(open)`, with the commit it shows if it is open.
+    /// An open one leaves the root first, then
+    /// `refuse_if_used()` may refuse; its inodes stay valid until all
+    /// succeeded, and it is put back if not. No snapshot is opened meanwhile.
+    /// Returns `remove_registration`'s result and whether it was open.
     pub fn remove<T>(
         &self,
         name: &[u8],
-        resolve: impl FnOnce() -> Option<ObjectId>,
         refuse_if_used: impl FnOnce() -> anyhow::Result<()>,
-        remove_registration: impl FnOnce(&ObjectId, bool) -> anyhow::Result<T>,
+        remove_registration: impl FnOnce(Option<&ObjectId>) -> anyhow::Result<T>,
     ) -> anyhow::Result<(T, bool)> {
         let _creating = self.creating.lock();
         let slot = {
@@ -163,23 +140,17 @@ impl Snapshots {
             })
         };
         let result = (|| {
-            let open = match slot {
+            let commit = match slot {
                 Some(slot) => {
+                    let snapshot = self
+                        .get(slot)
+                        .map_err(|_| anyhow::anyhow!("snapshot gone"))?;
                     refuse_if_used()?;
-                    Some(
-                        self.get(slot)
-                            .map_err(|_| anyhow::anyhow!("snapshot gone"))?
-                            .commit,
-                    )
+                    Some(snapshot.commit)
                 }
                 None => None,
             };
-            let commit = open.or_else(resolve).ok_or_else(|| {
-                Refusal::NotFound.error(format!("no snapshot {}", String::from_utf8_lossy(name)))
-            })?;
-            // Out of the root already, and no snapshot opens meanwhile.
-            let shared = self.open_names_of(&commit) > 0;
-            remove_registration(&commit, shared)
+            remove_registration(commit.as_ref())
         })();
         if let Some(slot) = slot {
             match result {
@@ -260,12 +231,22 @@ impl Snapshots {
         }
         let path = self.mount_point.join(OsStr::from_bytes(name));
         // Another name may already resolve to the same commit: new slot (own
-        // directory inodes), same directory table and worktree.
+        // directory inodes) and registration, same directory table.
         let existing = (self.list.read().iter().flatten())
             .find(|s| s.commit == commit.id)
-            .cloned();
+            .map(|s| s.dirs.clone());
         let snapshot = match existing {
-            Some(s) => (*s).clone(), // a new slot shares its tables
+            Some(dirs) => {
+                let (snapshot, index) = self.register(store, spec, commit.id, dirs, &path)?;
+                info!(
+                    "snapshot {spec} -> {}: trees of an open name; index {:?} ({} MB), write {:?}",
+                    commit.id,
+                    index.took,
+                    index.bytes >> 20,
+                    index.write
+                );
+                snapshot
+            }
             None => self.create(store, spec, commit, loaded, &path)?,
         };
         let slot = {
@@ -290,7 +271,6 @@ impl Snapshots {
         loaded: Loaded,
         path: &Path,
     ) -> Result<Snapshot, Errno> {
-        let fail = |what: &str, e: anyhow::Error| load_failed(&format!("{what} for {spec}"), e);
         let Loaded {
             root,
             started,
@@ -298,6 +278,39 @@ impl Snapshots {
             took: t_trees,
         } = loaded;
         let dirs = store.dir_table(root);
+        let n_dirs = dirs.len();
+        let (snapshot, index) = self.register(store, spec, commit.id, dirs.into(), path)?;
+        let after = store.stats();
+        info!(
+            "snapshot {spec} -> {}: {} files, {n_dirs} dirs; new: {} trees, {} entries, {} files; \
+             trees {t_trees:?}, index {:?} ({} MB), write {:?}, total {:?}",
+            commit.id,
+            index.count,
+            after.trees - before.trees,
+            after.entries - before.entries,
+            after.files - before.files,
+            index.took,
+            index.bytes >> 20,
+            index.write,
+            started.elapsed()
+        );
+        // Hand memory freed after a large tree load back to the OS instead of keeping
+        // it for the life of the mount.
+        unsafe { libc::malloc_trim(0) };
+        Ok(snapshot)
+    }
+
+    /// Registers snapshot `@<spec>` at `path`, of `commit` with directory
+    /// table `dirs`: its worktree, with the git index written anew.
+    fn register(
+        &self,
+        store: &Store,
+        spec: &str,
+        commit: ObjectId,
+        dirs: Arc<[DirRec]>,
+        path: &Path,
+    ) -> Result<(Snapshot, Written), Errno> {
+        let started = Instant::now();
         let capacity = self.last_index_len.load(Ordering::Relaxed);
         let mut writer = IndexWriter::new(self.stat, capacity + capacity / 8);
         // The index keeps only the low 32 bits of the inode, which don't depend on the slot.
@@ -305,34 +318,32 @@ impl Snapshots {
         let count = writer.len();
         let index = writer.finish();
         self.last_index_len.store(index.len(), Ordering::Relaxed);
-        let t_index = started.elapsed();
-        let admin = worktree::register(&self.common_dir, &commit, &index, &path.join(".git"))
-            .map_err(|e| fail("registering worktree", e))?;
-        let after = store.stats();
-        info!(
-            "snapshot {spec} -> {}: {count} files, {} dirs; new: {} trees, {} entries, {} files; \
-             trees {t_trees:?}, index {:?} ({} MB), write {:?}, total {:?}",
-            commit.id,
-            dirs.len(),
-            after.trees - before.trees,
-            after.entries - before.entries,
-            after.files - before.files,
-            t_index - t_trees,
-            index.len() >> 20,
-            started.elapsed() - t_index,
-            started.elapsed()
-        );
-        drop(index);
-        // Hand memory freed after a large tree load back to the OS instead of keeping
-        // it for the life of the mount.
-        unsafe { libc::malloc_trim(0) };
+        let took = started.elapsed();
+        let admin = worktree::register(&self.common_dir, spec, &commit, &index, &path.join(".git"))
+            .map_err(|e| load_failed(&format!("registering worktree for {spec}"), e))?;
+        let written = Written {
+            count,
+            bytes: index.len(),
+            took,
+            write: started.elapsed() - took,
+        };
         let gitfile = format!("gitdir: {}\n", admin.display()).into_bytes();
-        Ok(Snapshot {
-            commit: commit.id,
+        let snapshot = Snapshot {
+            commit,
             gitfile: Arc::new(gitfile),
-            dirs: dirs.into(),
-        })
+            dirs,
+        };
+        Ok((snapshot, written))
     }
+}
+
+/// What `Snapshots::register` wrote: the index's entries and size, how long
+/// building it took, and writing the registration.
+struct Written {
+    count: u32,
+    bytes: usize,
+    took: Duration,
+    write: Duration,
 }
 
 /// A commit's tree, loaded before the creation lock, and what that took.

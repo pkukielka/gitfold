@@ -18,7 +18,6 @@ use super::views::Views;
 use super::workspace::Workspace;
 use super::workspaces::Workspaces;
 use crate::fs::workspace;
-use crate::git;
 use crate::refusal::Refusal;
 use crate::state::retire;
 use crate::store::Store;
@@ -59,22 +58,10 @@ impl Removal {
                 if self.snapshots.commit_of(name.as_bytes()).is_some() {
                     self.refuse_if_used(&path, name)?;
                 }
-                let resolve = || git::resolve(rev).ok().map(|c| c.id);
                 self.snapshots
-                    .remove(
-                        name.as_bytes(),
-                        resolve,
-                        refuse_if_used,
-                        |commit, shared| {
-                            retire::remove_snapshot_registration(
-                                &self.common_dir,
-                                rev,
-                                commit,
-                                shared,
-                                false,
-                            )
-                        },
-                    )
+                    .remove(name.as_bytes(), refuse_if_used, |open| {
+                        retire::remove_snapshot_registration(&self.common_dir, rev, false, open)
+                    })
                     .map(|(done, open)| match open {
                         true => (format!("closed snapshot {name}; {done}"), true),
                         false => (done, false),
@@ -140,16 +127,11 @@ impl Removal {
             if open.is_some() {
                 self.refuse_if_used(&path, name)?;
             }
-            let commit = open.or_else(|| git::resolve(rev).ok().map(|c| c.id));
-            let commit =
-                commit.ok_or_else(|| Refusal::NotFound.error(format!("no snapshot {name}")))?;
-            let shared = self.snapshots.open_names_of(&commit) > usize::from(open.is_some());
             return retire::remove_snapshot_registration(
                 &self.common_dir,
                 rev,
-                &commit,
-                shared,
                 true,
+                open.as_ref(),
             );
         }
         // Not open: checked while it can't be opened (catching up may write).

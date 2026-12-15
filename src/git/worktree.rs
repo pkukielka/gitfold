@@ -12,35 +12,86 @@ use anyhow::Result;
 use gix::ObjectId;
 
 use crate::fsutil;
-use crate::git::Commit;
 
-/// Snapshot registrations are named `<SNAPSHOT_PREFIX><first SNAPSHOT_HEX hex
-/// digits of the commit>`.
-const SNAPSHOT_PREFIX: &str = "gitfold-";
-const SNAPSHOT_HEX: usize = 12;
+/// Snapshot registrations are named `<SNAPSHOT_PREFIX><rev>`, the rev of the
+/// name `@<rev>` with bytes other than `[A-Za-z0-9_-]` as `%XX`: one per
+/// name, so names of one commit don't share an index (git stamps its
+/// untracked cache with the work tree's path, warning at any other). git reads
+/// a worktree's HEAD as ref `worktrees/<name>/HEAD` (`git gc` keeps its
+/// commit), so the name must be valid in a ref: no `..`, `~`, `.lock`. Before
+/// 0.7 they were named after the commit (`gitfold-<12 hex digits>`).
+const SNAPSHOT_PREFIX: &str = "gitfold-@";
+const OLD_SNAPSHOT_PREFIX: &str = "gitfold-";
+const OLD_SNAPSHOT_HEX: usize = 12;
 
-/// Creates `<common>/worktrees/gitfold-<sha>` with a detached HEAD at the commit
-/// and the given serialized index. Returns the admin dir; the mount's `.git`
-/// file must point at it.
+/// Creates the registration of snapshot `@<rev>` with a detached HEAD at
+/// `commit` and the given serialized index. Returns the admin dir; the mount's
+/// `.git` file must point at it.
 pub fn register(
     common_dir: &Path,
-    commit: &Commit,
+    rev: &str,
+    commit: &ObjectId,
     index: &[u8],
     gitfile: &Path,
 ) -> Result<PathBuf> {
-    let dir = snapshot_admin_dir(common_dir, &commit.id);
+    let head = format!("{commit}\n");
+    let dir = match snapshot_registration(common_dir, rev)? {
+        // Registered for another commit (the marker says which; HEAD may
+        // have moved in it): what git left for that one (ORIG_HEAD,
+        // BISECT_START, …) goes with it, but not the reflog, which keeps
+        // commits made in it from git's garbage collection.
+        Some(dir) if fs::read(dir.join(MARKER)).ok().as_deref() != Some(head.as_bytes()) => {
+            clear(&dir, &["logs"])?;
+            dir
+        }
+        Some(dir) => dir,
+        None => snapshot_admin_dir(common_dir, rev),
+    };
     let index = |path: &Path| fsutil::write_atomic(path, index);
-    write_admin(&dir, gitfile, index, &format!("{}\n", commit.id))?;
+    write_admin(&dir, gitfile, index, &head)?;
     Ok(dir)
 }
 
-/// Admin directory of the snapshot registration of `commit`.
-pub fn snapshot_admin_dir(common_dir: &Path, commit: &ObjectId) -> PathBuf {
-    common_dir.join("worktrees").join(format!(
-        "{SNAPSHOT_PREFIX}{}",
-        commit.to_hex_with_len(SNAPSHOT_HEX)
-    ))
+/// The admin directory of snapshot `@<rev>`'s registration, if there is one;
+/// refused if a worktree gitfold didn't make has its name (the user's: neither
+/// written over nor deleted).
+pub fn snapshot_registration(common_dir: &Path, rev: &str) -> Result<Option<PathBuf>> {
+    let dir = snapshot_admin_dir(common_dir, rev);
+    match fs::symlink_metadata(&dir) {
+        Ok(_) => {}
+        Err(e) if fsutil::not_found(&e) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    anyhow::ensure!(
+        ours(&dir)?,
+        "{} isn't gitfold's: a worktree of that name is in the way of snapshot @{rev}",
+        dir.display()
+    );
+    Ok(Some(dir))
 }
+
+/// Admin directory of the registration of snapshot `@<rev>`. A name longer
+/// than `SNAPSHOT_NAME_MAX` (a file name has at most 255 bytes; escaping
+/// triples some) is cut there and ends in `+` and a hash of the rev (`+` is
+/// escaped in others).
+pub fn snapshot_admin_dir(common_dir: &Path, rev: &str) -> PathBuf {
+    let mut name = SNAPSHOT_PREFIX.to_string();
+    for b in rev.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' => name.push(b as char),
+            _ => name.push_str(&format!("%{b:02X}")),
+        }
+    }
+    if name.len() > SNAPSHOT_NAME_MAX {
+        // The same in every build (a removal unmounted finds it).
+        let hash = crate::inode::fnv1a(rev.as_bytes());
+        name.truncate(SNAPSHOT_NAME_MAX - 17);
+        name.push_str(&format!("+{hash:016x}"));
+    }
+    common_dir.join("worktrees").join(name)
+}
+
+const SNAPSHOT_NAME_MAX: usize = 200;
 
 /// Registers a workspace on `branch` with admin directory `dir` (see
 /// `StateDir::admin`). HEAD and the index belong to git once the worktree exists,
@@ -67,6 +118,40 @@ pub fn is_registered(dir: &Path) -> bool {
     dir.join("HEAD").exists() && dir.join("index").exists()
 }
 
+/// Deletes what admin directory `dir` holds but `keep` and its marks
+/// (`made_by_us`): deleted last, if a deletion is cut short the rest is still
+/// gitfold's (removed or written over next time).
+fn clear(dir: &Path, keep: &[&str]) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if [MARKER, "locked"].iter().chain(keep).any(|k| name == *k) {
+            continue;
+        }
+        match entry.file_type()?.is_dir() {
+            true => fs::remove_dir_all(entry.path())?,
+            false => fs::remove_file(entry.path())?,
+        }
+    }
+    Ok(())
+}
+
+/// Deletes the snapshot registration with admin directory `dir`, its marks
+/// last (see `clear`). Nothing to do if it is gone.
+pub fn remove_snapshot_admin(dir: &Path) -> std::io::Result<()> {
+    let removing = || {
+        clear(dir, &[])?;
+        // `locked` first: without it, the marker still says gitfold's.
+        fsutil::remove_if_exists(&dir.join("locked"))?;
+        fsutil::remove_if_exists(&dir.join(MARKER))?;
+        fs::remove_dir(dir)
+    };
+    match removing() {
+        Err(e) if fsutil::not_found(&e) => Ok(()),
+        done => done,
+    }
+}
+
 /// Writes a worktree admin directory. HEAD goes last: git (and
 /// `register_branch`) treat a directory with HEAD as a worktree, so a crash
 /// earlier leaves something that is rewritten next time instead of a worktree
@@ -78,10 +163,14 @@ fn write_admin(
     head: &str,
 ) -> Result<()> {
     fs::create_dir_all(dir)?;
+    // First: it marks the directory gitfold's (`made_by_us`), and says what
+    // it was registered for (HEAD moves with what git does in it). Not
+    // atomic: a temporary file first would leave the directory unmarked.
+    fs::write(dir.join(MARKER), head)?;
+    // Keeps `git worktree prune` from deleting the entry while unmounted.
+    fsutil::write_atomic(&dir.join("locked"), LOCKED)?;
     fsutil::write_atomic(&dir.join("commondir"), b"../..\n")?;
     write_gitdir(dir, gitfile)?;
-    // Keeps `git worktree prune` from deleting the entry while unmounted.
-    fsutil::write_atomic(&dir.join("locked"), b"managed by gitfold\n")?;
     index(&dir.join("index"))?;
     fsutil::write_atomic(&dir.join("HEAD"), head.as_bytes())?;
     Ok(())
@@ -234,11 +323,103 @@ pub fn checked_out(common_dir: &Path, branch: &str, except: Option<&Path>) -> Op
     })
 }
 
-/// Whether `name` (in `<common>/worktrees/`) is a snapshot registration
-/// (`gitfold-<sha12>`, see `register`).
-pub fn is_snapshot_registration(name: &str) -> bool {
-    name.strip_prefix(SNAPSHOT_PREFIX)
-        .is_some_and(|hex| hex.len() == SNAPSHOT_HEX && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+/// Whether `dir` (in `<common>/worktrees/`) is a snapshot registration: named
+/// so (see `SNAPSHOT_PREFIX`; also as before 0.7), and gitfold's (marked,
+/// see `made_by_us`, or empty: a crash), not a worktree the user named alike.
+pub fn is_snapshot_registration(dir: &Path) -> std::io::Result<bool> {
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    Ok((name.starts_with(SNAPSHOT_PREFIX) && ours(dir)?)
+        || (is_old_snapshot_registration(&name) && made_by_us(dir)))
+}
+
+/// Whether the registration in `dir` is gitfold's: marked before anything else
+/// is written (`write_admin`), or empty, left by a crash before that.
+fn ours(dir: &Path) -> std::io::Result<bool> {
+    Ok(fs::read_dir(dir)?.next().is_none() || made_by_us(dir))
+}
+
+/// Whether the registration in `dir` was written by gitfold: marked
+/// (`MARKER`), or, before 0.7, locked with gitfold's reason (`git worktree
+/// unlock` deletes that, so it doesn't mark newer ones).
+fn made_by_us(dir: &Path) -> bool {
+    dir.join(MARKER).exists() || fs::read(dir.join("locked")).is_ok_and(|l| l == LOCKED)
+}
+
+/// The file that marks an admin directory gitfold's, written first.
+const MARKER: &str = "gitfold";
+
+/// The registration of `commit` made before 0.7, if there is one (and
+/// gitfold's). The daemon deletes those as it mounts (see
+/// `remove_old_snapshot_registrations`); for a removal until then.
+pub fn old_snapshot_registration(common_dir: &Path, commit: &ObjectId) -> Option<PathBuf> {
+    let hex = commit.to_hex_with_len(OLD_SNAPSHOT_HEX);
+    let dir = (common_dir.join("worktrees")).join(format!("{OLD_SNAPSHOT_PREFIX}{hex}"));
+    made_by_us(&dir).then_some(dir)
+}
+
+/// Whether `name` is a snapshot registration named after its commit, as
+/// before 0.7 (`gitfold-<12 hex digits>`).
+fn is_old_snapshot_registration(name: &str) -> bool {
+    name.strip_prefix(OLD_SNAPSHOT_PREFIX).is_some_and(|hex| {
+        hex.len() == OLD_SNAPSHOT_HEX && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+/// Deletes the snapshot registrations named as before 0.7: snapshots are
+/// registered per name now, so nothing opens them again, and `locked` keeps
+/// `git worktree prune` from deleting them. For the daemon as it mounts.
+/// Returns how many it deleted.
+pub fn remove_old_snapshot_registrations(common_dir: &Path) -> Result<usize> {
+    remove_snapshot_registrations(common_dir, |dir| {
+        // gitfold's, not a worktree the user named so.
+        let name = dir.file_name().unwrap_or_default().to_string_lossy();
+        Ok(is_old_snapshot_registration(&name) && made_by_us(dir))
+    })
+}
+
+/// Deletes the admin directories in `<common>/worktrees/` that `which`
+/// picks, each on its own: one that can't be checked or deleted keeps no
+/// other (all failures reported together). Returns how many it deleted.
+pub fn remove_snapshot_registrations(
+    common_dir: &Path,
+    which: impl Fn(&Path) -> std::io::Result<bool>,
+) -> Result<usize> {
+    let entries = match fs::read_dir(common_dir.join("worktrees")) {
+        Ok(entries) => entries,
+        // None yet: nothing registered.
+        Err(e) if fsutil::not_found(&e) => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+    let (mut removed, mut failed) = (0, Vec::new());
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(e) => {
+                failed.push(e.to_string());
+                continue;
+            }
+        };
+        match which(&path) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            // Deleted meanwhile (another prune).
+            Err(e) if fsutil::not_found(&e) => continue,
+            Err(e) => {
+                failed.push(format!("{}: {e}", path.display()));
+                continue;
+            }
+        }
+        match remove_snapshot_admin(&path) {
+            Ok(()) => removed += 1,
+            Err(e) => failed.push(format!("{}: {e}", path.display())),
+        }
+    }
+    anyhow::ensure!(
+        failed.is_empty(),
+        "removed {removed}, not {}",
+        failed.join("; ")
+    );
+    Ok(removed)
 }
 
 /// Refuses (a git operation in progress, `Refusal::Changes`) if git is busy in
@@ -254,5 +435,34 @@ pub fn refuse_if_busy(common_dir: &Path, admin: &Path, branch: &str, then: &str)
             Err(crate::refusal::Refusal::Changes.error(format!("{branch}: {why}; {then}")))
         }
         None => Ok(()),
+    }
+}
+
+/// Content of a registration's `locked` file, written by gitfold.
+const LOCKED: &[u8] = b"managed by gitfold\n";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One registration per name: escaped, and cut with a hash when long.
+    #[test]
+    fn snapshot_admin_dirs() {
+        let name = |rev: &str| {
+            let dir = snapshot_admin_dir(Path::new("/c"), rev);
+            dir.file_name().unwrap().to_string_lossy().into_owned()
+        };
+        assert_eq!(name("main"), "gitfold-@main");
+        assert_eq!(name("origin/main"), "gitfold-@origin%2Fmain");
+        assert_eq!(name("v1~2"), "gitfold-@v1%7E2");
+        // Valid in a ref (`worktrees/<name>/HEAD`): no `..`, `.lock`, `~`.
+        assert_eq!(name("a..b.lock"), "gitfold-@a%2E%2Eb%2Elock");
+        assert!(name(&"a/".repeat(100)).contains('+'));
+        let long = "a/".repeat(100);
+        assert_eq!(name(&long).len(), SNAPSHOT_NAME_MAX);
+        assert_ne!(name(&long), name(&format!("{long}b")));
+        assert!(name(&long).starts_with(SNAPSHOT_PREFIX));
+        assert!(is_old_snapshot_registration("gitfold-0123456789ab"));
+        assert!(!is_old_snapshot_registration("gitfold-ws-x"));
     }
 }

@@ -57,7 +57,7 @@ Non-goals for now: macOS and Windows; applying checkout filters
    git/worktree.rs  <----+           git/mod.rs (gitoxide object database)
                                   (lines are calls)
 
- on disk:  .git/worktrees/gitfold-<sha12>/   snapshot registrations
+ on disk:  .git/worktrees/gitfold-@<rev>/   snapshot registrations, one per name
            .git/worktrees/gitfold-ws-<id>/   workspace registrations
            .git/gitfold/<id>/                workspace state: base, branch, markers, times, reads, agents/, told/, followed, upper/, tmp/
            .git/gitfold/.tasks/<id>/         task folders (kept after the workspace)
@@ -254,7 +254,7 @@ Then, per request (`fs/workspace/`):
   (because `.` 0x2E < `/` 0x2F < `0` 0x30). It is also the git index's path
   order.
 - **Worktree registration**: the admin directory that makes a snapshot
-  (`.git/worktrees/gitfold-<sha12>/`) or workspace
+  (`.git/worktrees/gitfold-@<rev>/`) or workspace
   (`.git/worktrees/gitfold-ws-<id>/`) a linked git worktree.
 - **Dentry**: the kernel's cached name-to-inode link. A directory inode may have
   only one (one parent).
@@ -341,7 +341,8 @@ decision that creates them.
   base-pinning ref `refs/gitfold/<id>`, the own-commits ref
   `refs/gitfold-base/<branch>` and the per-branch settings in git config
   (`branch.<b>.gitfold*`), the
-  registration names `gitfold-<sha12>` and `gitfold-ws-<id>`, and the path
+  registration names `gitfold-@<rev>` (`gitfold-<sha12>` before 0.7, deleted as a
+  mount starts) and `gitfold-ws-<id>`, and the path
   hash. Changing any of them needs a migration, or every existing workspace's
   index stops matching (Chromium: 4.4 GB re-hashed). The daemon lock (an
   `flock` on the git common directory, or the `gitfold/.lock` file where that
@@ -515,8 +516,11 @@ everything below is about snapshots.
   44 MB of page cache instead of 4.4 GB.
 - *Directories are per slot*, because the kernel allows a directory inode only
   one dentry (parent). Two root names resolving to the same commit (`@HEAD` and
-  `@<its sha>`) share their `DirRec` array and worktree registration, but get
-  separate slots, so separate directory inodes.
+  `@<its sha>`) share their `DirRec` array, but get separate slots, so separate
+  directory inodes, and separate worktree registrations: git stamps the
+  untracked cache in the index with the work tree's path, and at any other
+  warns on every `git status` ("untracked cache is disabled on this system or
+  location"), so one index shared by two names warned in one of them.
 - *Nothing to look up:* decoding is arithmetic, so snapshots have no inode
   table.
 
@@ -534,10 +538,12 @@ everything below is about snapshots.
 
 ### Snapshots are real linked worktrees
 
-**What:** each snapshotted commit gets
-`<repo>/.git/worktrees/gitfold-<sha12>/` with `HEAD` (detached at the commit),
-`commondir`, `gitdir`, `locked` and `index`; the snapshot's virtual `.git` file
-points there.
+**What:** each snapshot name (`@<rev>`) gets
+`<repo>/.git/worktrees/gitfold-@<rev>/` with `HEAD` (detached at the commit),
+`commondir`, `gitdir`, `locked`, `index` and `gitfold`, a marker naming the
+commit it was registered for (gitfold touches only directories it marked, or
+empty ones; another commit's leftovers are cleared, the reflog kept); the
+snapshot's virtual `.git` file points there.
 
 **Why:** every git command works unmodified, including tools that use libgit2
 or gitoxide. For writable branches it also brings git's own protection for
