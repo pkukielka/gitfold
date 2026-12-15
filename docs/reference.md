@@ -98,7 +98,7 @@ Options:
 
 | option | default | |
 |---|---|---|
-| `--prewarm none\|meta\|content` | `meta` | After opening a snapshot, workspace or view, walk it in the background to fill kernel caches. `meta` makes the first `find`/`git status` fast; `content` also reads every file, so the first grep is fast too, at the cost of page cache equal to the tree size. The directory is usable while this runs (chromium: 0.70 s for a snapshot, 1.16 s for a workspace). |
+| `--prewarm none\|meta\|content` | `meta` | After opening a snapshot, workspace or view, walk it in the background to fill kernel caches. `meta` makes the first `find`/`git status` fast; `content` also reads every file, so the first grep is fast too, at the cost of page cache equal to the tree size. The directory is usable while this runs (chromium: 0.70 s for a snapshot, 1.16 s for a workspace). Then, for a snapshot or workspace, its index's untracked cache is filled (see [With coding agents](#with-coding-agents)). |
 | `--prewarm-threads N` | 4 (or half the CPUs, if fewer) | Threads used by each prewarm walk. More only queue in the daemon. |
 | `--prewarm-walks N` | 2 | Walks running at once; walks of what is opened meanwhile wait their turn. |
 | `--track-reads` | off | Record the files Claude Code reads in workspaces, as the gitfold plugin's hook reports them (not gitfold-core's), for `gitfold overlaps`. A workspace's own setting wins (`gitfold track-reads`). |
@@ -659,12 +659,16 @@ So do a workspace's base following a branch that moved, and the checks of
     ([anthropics/claude-code#97752](https://github.com/anthropics/claude-code/issues/97752)):
     about 9 per 8-command session, seconds each on a tree of over a million files. No
     Claude Code setting controls it (`CLAUDE_CODE_BASH_EDIT_DIFF=0`
-    doesn't). It has no `--ignored`, so git's untracked cache can serve it:
-    run `git config core.untrackedCache true` once in the repository (the
-    config is shared by all its workspaces). The cache itself lives in each
-    workspace's index, so run a plain `git status` once in each workspace to
-    fill it (the scan, with `--no-optional-locks`, never writes it). On a
-    Spark workspace (27.6k files) it went from 41 ms to 19 ms, listing no
+    doesn't). It has no `--ignored`, so git's untracked cache can serve it,
+    and gitfold fills one in each snapshot's and workspace's index after its
+    prewarm walk (the scan, with `--no-optional-locks`, never writes the
+    index, so it can't fill one itself). That run also refreshes stat data
+    that went stale, which the scan would otherwise re-hash every time. Not
+    with `--prewarm none`, `core.untrackedCache=false`, or `core.fsmonitor`
+    set (the fill runs git without it, which would drop its token); the daemon's log
+    says `untracked cache of <path>: filled`. On a Chromium snapshot
+    (512k files) the scan went from 2.5 s to 1.0 s cold and 0.8 s to 0.37 s
+    warm; on a Spark workspace (27.6k files) from 41 ms to 19 ms, listing no
     directory. Its results matched uncached runs across additions and
     removals, `.gitignore` edits, commits, `stash -u`, `clean` and invisible
     rebases, and unchanged directories (dated 2020-01-01) are trusted at

@@ -97,19 +97,23 @@ const SNAPSHOT_NAME_MAX: usize = 200;
 /// `StateDir::admin`). HEAD and the index belong to git once the worktree exists,
 /// so they are only written when it is new or incomplete (`index` is called
 /// then, to put the index at the path it is given); otherwise this just points
-/// `gitdir` at the current mount path.
+/// `gitdir` at the current mount path. Returns whether it pointed elsewhere
+/// before (the mount point changed): the index then holds what git recorded
+/// for another path (see `untracked::drop_moved`).
 pub fn register_branch(
     dir: &Path,
     branch: &str,
     gitfile: &Path,
     index: impl FnOnce(&Path) -> std::io::Result<()>,
-) -> Result<()> {
+) -> Result<bool> {
     if is_registered(dir) {
+        let line = gitdir_line(gitfile);
+        let moved = fs::read(dir.join("gitdir")).ok().as_deref() != Some(line.as_bytes());
         write_gitdir(dir, gitfile)?;
-    } else {
-        write_admin(dir, gitfile, index, &format!("ref: refs/heads/{branch}\n"))?;
+        return Ok(moved);
     }
-    Ok(())
+    write_admin(dir, gitfile, index, &format!("ref: refs/heads/{branch}\n"))?;
+    Ok(false)
 }
 
 /// Whether admin directory `dir` holds a complete registration:
@@ -179,8 +183,12 @@ fn write_admin(
 /// Points the registration with admin directory `dir` at the mount's `.git`
 /// file `gitfile`.
 fn write_gitdir(dir: &Path, gitfile: &Path) -> std::io::Result<()> {
-    let line = format!("{}\n", gitfile.display());
-    fsutil::write_atomic(&dir.join("gitdir"), line.as_bytes())
+    fsutil::write_atomic(&dir.join("gitdir"), gitdir_line(gitfile).as_bytes())
+}
+
+/// The content of `gitdir` for `.git` file `gitfile`.
+fn gitdir_line(gitfile: &Path) -> String {
+    format!("{}\n", gitfile.display())
 }
 
 /// Keeps `commit` reachable for `git gc` with ref `name` (a workspace's base is

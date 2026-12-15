@@ -83,6 +83,23 @@ pub fn not_found(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ENOTDIR)
 }
 
+/// Copies file `from` to `to`, with its modification time. For a git index:
+/// git takes entries changed within the index's own timestamp as racily
+/// clean, rechecking them, so a copy must keep it. Returns false, copying
+/// nothing, if there is no `from`.
+pub fn copy_with_mtime(from: &Path, to: &Path) -> io::Result<bool> {
+    let mut from = match fs::File::open(from) {
+        Ok(file) => file,
+        Err(e) if not_found(&e) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let modified = from.metadata()?.modified()?;
+    let mut to = fs::File::create(to)?;
+    io::copy(&mut from, &mut to)?;
+    to.set_modified(modified)?;
+    Ok(true)
+}
+
 /// Removes file `path`, if there is one.
 pub fn remove_if_exists(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {

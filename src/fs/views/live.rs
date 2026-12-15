@@ -70,18 +70,9 @@ impl Private {
 /// time: git tells racily clean entries by it (a file changed within the
 /// index's timestamp is checked). No index: git starts from an empty one.
 fn copy_index(index: &Path, copy: &Path) -> Result<()> {
-    let mut from = match std::fs::File::open(index) {
-        Ok(file) => file,
-        Err(e) if crate::fsutil::not_found(&e) => return Ok(()),
-        Err(e) => return Err(e).with_context(|| format!("opening {}", index.display())),
-    };
-    let mut copying = || -> std::io::Result<()> {
-        let modified = from.metadata()?.modified()?;
-        let mut to = std::fs::File::create(copy)?;
-        std::io::copy(&mut from, &mut to)?;
-        to.set_modified(modified)
-    };
-    copying().with_context(|| format!("copying {} to {}", index.display(), copy.display()))
+    crate::fsutil::copy_with_mtime(index, copy)
+        .map(drop)
+        .with_context(|| format!("copying {} to {}", index.display(), copy.display()))
 }
 
 /// git in the workspace at `dir`, on index `index`, its objects going to the

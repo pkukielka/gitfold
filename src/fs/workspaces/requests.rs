@@ -125,7 +125,7 @@ impl Workspaces {
             }
             mode => {
                 prewarm::stop_under(&path);
-                let spawned = prewarm::spawn(path.clone(), mode, self.prewarm_threads);
+                let spawned = self.spawn_walk(branch, mode);
                 let path = path.display();
                 match spawned {
                     Spawned::Now => format!("walking {path} ({mode})"),
