@@ -427,8 +427,9 @@ pub fn unmount(mountpoint: &Path) -> Result<()> {
         } else if told == 1 && waited > Duration::from_secs(15) {
             outln!(
                 "still waiting: the repository is locked. The mount may still be in use in \
-                 another mount namespace (a container, a sandbox), or a `gitfold remove` or \
-                 `prune` holds the lock. It is unmounted here; Ctrl-C is safe."
+                 another mount namespace (a container, a sandbox), or a `gitfold remove`, \
+                 `prune` or `branch --with-changes` holds the lock. It is unmounted here; \
+                 Ctrl-C is safe."
             )?;
             told = 2;
         }

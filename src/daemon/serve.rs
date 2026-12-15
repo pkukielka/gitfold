@@ -59,7 +59,6 @@ pub fn run(options: Options) -> Result<()> {
     // inherited from whatever started the daemon would have the kernel reap
     // them first.
     unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
-    super::unmount_on_signal(mountpoint.clone());
     prewarm::set_max_walks(prewarm_walks as usize);
     // Absolute: the repository handle keeps the path it was opened with.
     let common_dir = crate::git::init(&std::path::absolute(&repo)?)?;
@@ -68,6 +67,9 @@ pub fn run(options: Options) -> Result<()> {
     std::env::set_current_dir("/")?;
     // Held until the daemon exits (see `crate::lock::mount_lock`).
     let _lock = crate::lock::mount_lock(&common_dir)?;
+    // Only now: while it waited for the lock, another daemon's mount may have
+    // come up at this mount point, which a signal must not unmount.
+    super::unmount_on_signal(mountpoint.clone());
     match crate::git::worktree::remove_old_snapshot_registrations(&common_dir) {
         Ok(0) => {}
         Ok(n) => log::info!("removed {n} snapshot registrations named as before 0.7"),
