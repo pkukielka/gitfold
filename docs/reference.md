@@ -102,7 +102,7 @@ Options:
 | `--prewarm-threads N` | 4 (or half the CPUs, if fewer) | Threads used by each prewarm walk. More only queue in the daemon. |
 | `--prewarm-walks N` | 2 | Walks running at once; walks of what is opened meanwhile wait their turn. |
 | `--track-reads` | off | Record the files Claude Code reads in workspaces, as the gitfold plugin's hook reports them (not gitfold-core's), for `gitfold overlaps`. A workspace's own setting wins (`gitfold track-reads`). |
-| `--no-share-inodes` | off (shared) | Give every workspace file an inode of its own. By default a file unchanged from its workspace's base shares its inode, and its page cache, with the same file at the same path in other workspaces: ten Chromium workspaces grepped at once take about 8 s warm instead of 32 s. Sharing needs an open and a release per file read; this flag turns those off too, so a single warm `rg` over Chromium takes 0.4-0.5 s instead of 1.0-1.1 s. See [Differences from a checkout](#differences-from-a-checkout). |
+| `--no-share-inodes` | off (shared) | Give every workspace file an inode of its own. By default a file unchanged from its workspace's base shares its inode, and its page cache, with the same file at the same path in other workspaces: ten Chromium workspaces searched at once need about 12 GiB of memory instead of 54 GiB, and their first `rg` takes 10 s instead of 25 s. Sharing needs an open and a release per file read; this flag turns those off too, so a single warm `rg` over Chromium takes 0.4-0.5 s instead of 1.0-1.1 s. See [Differences from a checkout](#differences-from-a-checkout). |
 | `--threads N` | 6 (also for 0) | FUSE worker threads (uncached files of 16 KiB or more outside views decompress instead on a pool of one thread per CPU). None waits on a busy workspace or for a resting view to wake: those requests park on threads of the workspace's or view's own. |
 
 A workspace can have its own prewarm mode, kept across remounts in the branch's
@@ -818,7 +818,10 @@ repository:
   own inode in that workspace; a change through a descriptor opened read-only (`fchmod`,
   `futimens` on an `O_RDONLY` file) fails with `ESTALE` instead, and a reader
   that opened the file before the change, or an inotify watch on the file
-  itself, goes on seeing the unchanged file.
+  itself, goes on seeing the unchanged file. Switching `--no-share-inodes`
+  on or off changes inode numbers, which git keeps in its index, so the
+  first `git status` in each workspace afterwards reads every file again
+  (32-33 s for one Chromium workspace instead of 3 s).
 - **Submodules** appear as empty directories, as in a checkout without
   `git submodule update`; they can't be initialized inside the mount.
 
@@ -908,25 +911,52 @@ you), `maintenance.auto=false` (git's automatic maintenance off, gitfold's too),
 
 ### Many at once
 
-Ten workspaces or `git worktree`s of Chromium's `HEAD~1..10`, one `rg` in each
-at once, on a machine with 67 GB of RAM (seconds, fastest to slowest; two
-runs each, one for `--no-share-inodes`):
+Ten workspaces or `git worktree`s of Chromium's `HEAD~1..10` (4.1 GiB of
+files each), all ten scanned at the same time on a machine with 62 GiB of
+RAM: caches dropped, then `find` twice and `rg` twice; caches dropped again
+before `git status`. To stand in for a smaller machine, the same ran in a
+cgroup limited to 16 GiB (`MemoryMax`, which counts page cache and kernel
+inodes); a 32 GiB limit gave nearly the same times. Seconds, fastest to
+slowest of the ten:
 
-| | first `rg` | repeated `rg` | kernel inodes |
+| | 10 worktrees, 62 GiB | 10 worktrees, 16 GiB | 10 workspaces, 62, 32 or 16 GiB |
 |---|---:|---:|---:|
-| native worktrees | 13.4-15.0 | 12.4-13.7 | ~5.6M (inferred: one per file per checkout) |
-| workspaces | 12.1-12.3 | 7.9-8.2 | 1.0M |
-| workspaces, `--no-share-inodes` | 31.5-31.6 | 32.1-32.3 | 5.6M |
+| `find . -type f`, first | 5.3-5.4 | 5.3-5.4 | 4.5-4.6 |
+| `find`, repeated | 0.62-0.63 | 0.62-0.63 | 1.05-1.10 |
+| `rg`, first | 13.7-13.8 | 13.8-13.9 | 9.8-9.9 |
+| `rg`, repeated | 4.2-5.8 | 13.4-13.6 | 5.1-7.5 |
+| `git status`, first | 3.2-3.3 | 3.1-3.2 | 9.4 |
+| `git status`, repeated | 1.34-1.46 | 1.40-1.44 | 1.71-1.80 |
+| memory in use after `rg` | 53.8 GiB | 15.5 GiB (at the limit) | 12.1-12.4 GiB |
+| of which page cache | 46.4 GiB | 11.6 GiB | 9.8 GiB |
+| of which kernel slab, mostly inodes and dentries | 7.3 GiB (5.6M inodes) | 3.9 GiB (3.0M inodes) | 2.1 GiB (1.0M inodes) |
 
-Ten worktrees hold 44 GB of files, more than this machine kept cached, so
-they evict each other and a repeated search is little faster than the first.
-Workspaces share one copy of each file unchanged from their bases: about 7
-GB of page cache, and one kernel inode per file, not one per file per
-checkout. Without sharing, each workspace caches its own copy, and a miss
-costs a decompression instead of a disk read. With enough free memory to keep
-every worktree cached, worktrees would win: one warm `rg` takes 0.37 s
-natively against 1.0 s in a workspace. Native kernel caches can't be dropped
-without root, so the native first `rg` starts with its directories cached.
-`find` is slower: 1.05 s repeated in ten workspaces at once against 0.63 s
-natively. Details: [bench/RESULTS.md](../bench/RESULTS.md), "many workspaces
-against native worktrees".
+Ten worktrees need 54 GiB to stay cached. While they fit, a repeated `rg`
+is faster in them than in workspaces, where every open is a round trip to
+gitfold. With 16 GiB they evict each other, and a repeated `rg` takes as
+long as the first. Workspaces share one cached copy and one kernel inode of
+each file unchanged from their bases, need about 12 GiB, and run the same
+under any limit. Their first `rg` and `find` are faster in any case; for
+`rg`, gitfold reads each unchanged file from git once for all ten. `git
+status` and a repeated `find` are faster in worktrees. Only the 16 GiB run
+gave a clean first `git status` in workspaces; the other runs took 45 s, as
+their workspaces had last been mounted in the other inode mode (see Inodes in [Differences from a
+checkout](#differences-from-a-checkout)). The gitfold daemon's memory is
+counted in the workspaces' column. Details:
+[bench/RESULTS.md](../bench/RESULTS.md), "many workspaces against native
+worktrees".
+
+Beyond scans:
+
+| | 10 worktrees | 10 workspaces |
+|---|---:|---:|
+| create one | 17.4-18.5 s | 0.87 s |
+| disk, each | 5.5 GiB, plus 72 MiB under `.git/worktrees` | 41 MiB under `.git/worktrees`, plus the files you change |
+| disk, all ten | 56 GiB | 0.4 GiB |
+| memory to keep all ten cached | 54 GiB | 12 GiB |
+| daemon memory | none | 415-489 MiB right after ten `rg`s (an earlier run); 140-160 MiB at the end |
+| writes, one checkout | native | many small files 4-6x slower, large ones under 2x; a Linux kernel build 2.5-4% slower (incremental 11-29%) |
+
+gitfold wins on setup, disk and memory, and on speed once ten worktrees no
+longer fit in memory. Worktrees win on repeated reads while they fit, on
+`git status` and on writes.
