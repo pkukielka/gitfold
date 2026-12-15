@@ -1186,29 +1186,48 @@ One workspace of `HEAD~1`, two runs each (ms; daemon CPU, user and system, in pa
 - Rebased onto `main` (io_uring removed), one run: one workspace's warm `rg` 1.00-1.05 s,
   ten at once 7.3-7.9 s warm.
 
-## 2026-12-14, many workspaces against native worktrees, as merged
+## 2026-12-15, many workspaces against native worktrees, as merged
 
-The comparison above repeated on `main` after #100 (980d67d), all in one session, twice in
-the order native, shared, `--no-share-inodes`, native, shared. Chromium, 10 workspaces or
-`git worktree`s of `HEAD~1..10` (4.1 GiB of files each), one scan in each at once; 62 GiB
-of RAM, 24 CPUs; `--prewarm none`. Cold: native file data evicted with `vmtouch -e`,
-gitfold freshly mounted. Seconds, fastest-slowest scan of both runs (one run with
-`--no-share-inodes`).
+On `main` after #100 (980d67d). Chromium, 10 workspaces or `git worktree`s of `HEAD~1..10`
+(4.1 GiB of files each; 5.5 GiB on disk per worktree), one scan in each at once; 62 GiB of
+RAM, 24 CPUs; `--prewarm none`. Each phase drops caches (`drop_caches`, with sudo), then
+runs `find` twice and `rg` twice, so cold `rg` finds inodes and dentries already cached;
+it drops caches again before its two `git status`. Inode counts from `/proc/slabinfo`;
+slab, page cache (`file`) and memory in use (`memory.current`) are the cgroup's, after the
+repeated `rg`, and include the daemon. Run unlimited, then in a `systemd-run --user
+--scope` with `MemoryMax` 32 GiB and 16 GiB and no swap. Seconds, fastest-slowest of the
+ten.
 
-| | cold `rg` | warm `rg` | warm `find` | cold `find`: inodes, slab |
-|---|---|---|---|---|
-| native worktrees | 13.4-15.0 | 12.4-13.7 | 0.63-0.64 | |
-| workspaces, shared (default) | 12.1-12.3 | 7.9-8.2 | 1.05-1.07 | +1.0M, +1.8 GB |
-| workspaces, `--no-share-inodes` | 31.5-31.6 | 32.1-32.3 | 1.03-1.06 | +5.6M, +5.9 GB |
+| | native, 62 GiB | native, 32 GiB | native, 16 GiB | workspaces, 62 / 32 / 16 GiB | `--no-share-inodes`, 62 GiB |
+|---|---|---|---|---|---|
+| cold `find` | 5.3-5.4 | 5.7-5.8 | 5.3-5.4 | 4.5-4.6 (all three) | 4.7-4.9 |
+| warm `find` | 0.62-0.63 | 0.61-0.63 | 0.62-0.63 | 1.05-1.10 (all three) | 1.06-1.07 |
+| cold `rg` | 13.7-13.8 | 13.9-14.0 | 13.8-13.9 | 9.8-9.9 (all three) | 25.3-25.4 |
+| warm `rg` | 4.2-5.8 | 13.1-13.4 | 13.4-13.6 | 5.1-7.5 / 7.3 / 7.0-7.5 | 9.2-14.3 |
+| cold `git status` | 3.2-3.3 | 3.2 | 3.1-3.2 | 45.5 / 44.8 / 9.4 | 45.7-45.8 |
+| warm `git status` | 1.34-1.46 | 1.41-1.44 | 1.40-1.44 | 1.71-1.80 (all three) | 1.85-1.89 |
+| memory in use | 53.8 GiB | 31.7 GiB | 15.5 GiB | 12.2 / 12.1 / 12.4 GiB | 53.8 GiB |
+| page cache | 46.4 GiB | 25.8 GiB | 11.6 GiB | 9.8 GiB (all three) | 46.0 GiB |
+| slab | 7.3 GiB | 5.9 GiB | 3.9 GiB | 2.1 GiB (all three) | 6.8 GiB |
+| inodes after `rg` | 5.6M ext4 | 4.6M | 3.0M | 1.0M FUSE | 5.5M FUSE |
+| daemon `RssAnon` at the end | | | | 139 / 148 / 156 MiB | 1076 MiB |
 
-- Ten native worktrees hold 41 GiB of files; on this machine they evict each other, and a
-  warm scan is little faster than a cold one. Shared workspaces need one copy of each
-  unchanged file (+6.7-7.4 GB in the previous entry's clean runs) and scan 1.5-1.7 times
-  faster warm. With enough free memory to keep all ten cached, native would win (one warm
-  `rg`: 0.37 s native, 1.0 s in a workspace).
-- Kernel inodes: one per unchanged file for all shared workspaces. Native worktrees: one per
-  file per checkout (10 x ~558k files and directories, ~5.6M; inferred, as measured for
-  unshared workspaces). Without root, native dentries and inodes can't be
-  dropped, so native slab isn't comparable and both its `find` runs are warm.
-- Each run started with the page cache full of the previous one's files (about 1.5 GB
-  free), so page-cache growth is left out here; the times agreed across the two runs.
+- Ten native worktrees need 54 GiB to stay cached. With them all cached, a warm native `rg`
+  is faster than in workspaces; under 32 or 16 GiB they evict each other and a warm scan
+  is as slow as a cold one. Shared workspaces need about 12 GiB and are unaffected by
+  either limit.
+- A cold `find` creates natively only directory inodes (469k ext4 inodes, 480k dentries):
+  `getdents` reports which entries are files. In workspaces, `readdirplus` creates a dentry
+  for every entry and an inode for every file, shared across workspaces (1.0M FUSE inodes,
+  5.6M dentries).
+- Cold `git status` of 45 s: git keeps each file's inode number in the index, and these
+  workspaces had last been mounted in the other mode (shared or `--no-share-inodes`), so
+  git read every file again. Confirmed on one workspace: the index held the other mode's
+  numbers, and the first `git status` after each switch took 31.8 and 33.2 s, against 3.2 s
+  with no switch; unshared numbers stay the same across remounts. So 9.4 s (16 GiB) is the
+  only clean cold figure for workspaces.
+- Native warm `rg` of 12.6-13.2 s in the 2026-12-14 entries, and 12.4-13.7 s in a repeat
+  right after #100 merged, came from runs that started with the page cache full of earlier
+  runs' files (1.0-1.4 GiB free after each native `rg`): other data evicted native there,
+  not the machine's size. In that repeat, the shared daemon's `RssAnon` was 415-489 MiB
+  right after ten `rg`s.

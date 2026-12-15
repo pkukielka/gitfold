@@ -17,7 +17,7 @@ gitfold's numbers come from [bench/RESULTS.md](../bench/RESULTS.md). Checked
 
 | | Strengths | Weaknesses | Best for |
 |---|---|---|---|
-| **gitfold** | Any branch or commit as a folder in about a second, almost no disk; copies share page cache, so many at once outrun worktrees that outgrow memory; real git worktrees; branches follow their parents; merged views and conflict notices across workspaces | Writes through FUSE: slower builds, small files 4-6x slower; Linux only; no Git LFS content, `.gitattributes` filters or submodules | Many working copies of a big repository, such as parallel coding agents |
+| **gitfold** | Any branch or commit as a folder in about a second, almost no disk; copies share page cache and kernel inodes, so ten need under a quarter of the memory of ten worktrees; real git worktrees; branches follow their parents; merged views and conflict notices across workspaces | Writes through FUSE: slower builds, small files 4-6x slower; Linux only; no Git LFS content, `.gitattributes` filters or submodules | Many working copies of a big repository, such as parallel coding agents |
 | `git worktree` | Native speed for one copy; full git support; every platform | Each copy writes every file, and caches it in memory on its own; submodules across worktrees are incomplete | A few copies of a small or medium repository |
 | Sparse checkout, partial clone, Scalar | Native speed on a smaller tree; Scalar sets up a big repository with these and background maintenance; every platform | Tools see only the chosen slice; a partial clone still writes each worktree in full and needs its remote | A known part of a huge repository |
 | Reflink copies, btrfs snapshots | Native writes; cheap copies of a *built* tree, build output included | Copy-on-write filesystems only; copies an existing checkout (another revision means checking it out in the copy); each copy must be registered, and git re-reads every file once | Copies of built trees |
@@ -75,9 +75,10 @@ checkouts of a superproject incomplete [1].
 your tools see the same thing; it reads unchanged files from the object store
 instead of writing them out, and stores only what you change (under
 `.git/gitfold/`). Workspaces of nearby commits also share one page-cache copy
-of each unchanged file, where every worktree caches its own. On a 67 GB
-machine, ten Chromium worktrees (44 GB of files) evict each other: ten `rg`
-at once take 13 s even warm, against 8 s in ten workspaces (see [Many at
+of each unchanged file, where every worktree caches its own. Ten Chromium
+worktrees searched at once used 54 GiB of memory, ten workspaces 12 GiB.
+With 16 or 32 GiB, the worktrees evict each other, and a repeated `rg` takes
+over 13 s in them against 7 s in workspaces (see [Many at
 once](reference.md#many-at-once)).
 
 **Pick it instead when** a checkout is cheap enough, writes must be native, or
