@@ -912,37 +912,39 @@ you), `maintenance.auto=false` (git's automatic maintenance off, gitfold's too),
 ### Many at once
 
 Ten workspaces or `git worktree`s of Chromium's `HEAD~1..10` (4.1 GiB of
-files each), all ten scanned at the same time on a machine with 62 GiB of
-RAM: caches dropped, then `find` twice and `rg` twice; caches dropped again
-before `git status`. To stand in for a smaller machine, the same ran in a
-cgroup limited to 16 GiB (`MemoryMax`, which counts page cache and kernel
-inodes); a 32 GiB limit gave nearly the same times. Seconds, fastest to
-slowest of the ten:
+files each), all ten scanned at the same time: caches dropped, then `find`
+twice and `rg` twice; caches dropped again before `git status`. The machine
+has 62 GiB of RAM; to stand in for smaller ones, the same ran in cgroups
+limited to 32 and 16 GiB (`MemoryMax`, which counts page cache
+and kernel inodes). Seconds, fastest to slowest of the ten, worktrees /
+workspaces:
 
-| | 10 worktrees, 62 GiB | 10 worktrees, 16 GiB | 10 workspaces, 62, 32 or 16 GiB |
+| | 62 GiB | 32 GiB | 16 GiB |
 |---|---:|---:|---:|
-| `find . -type f`, first | 5.3-5.4 | 5.3-5.4 | 4.5-4.6 |
-| `find`, repeated | 0.62-0.63 | 0.62-0.63 | 1.05-1.10 |
-| `rg`, first | 13.7-13.8 | 13.8-13.9 | 9.8-9.9 |
-| `rg`, repeated | 4.2-5.8 | 13.4-13.6 | 5.1-7.5 |
-| `git status`, first | 3.2-3.3 | 3.1-3.2 | 9.4 |
-| `git status`, repeated | 1.34-1.46 | 1.40-1.44 | 1.71-1.80 |
-| memory in use after `rg` | 53.8 GiB | 15.5 GiB (at the limit) | 12.1-12.4 GiB |
-| of which page cache | 46.4 GiB | 11.6 GiB | 9.8 GiB |
-| of which kernel slab, mostly inodes and dentries | 7.3 GiB (5.6M inodes) | 3.9 GiB (3.0M inodes) | 2.1 GiB (1.0M inodes) |
+| `find . -type f`, first | 5.3-5.4 / 4.6 | 5.7-5.8 / 4.5 | 5.3-5.4 / 4.6 |
+| `find`, repeated | 0.62-0.63 / 1.09-1.10 | 0.61-0.63 / 1.06-1.07 | 0.62-0.63 / 1.05-1.07 |
+| `rg`, first | 13.7-13.8 / 9.8-9.9 | 13.9-14.0 / 9.8 | 13.8-13.9 / 9.9 |
+| `rg`, repeated | 4.2-5.8 / 5.1-7.5 | 13.1-13.4 / 7.3 | 13.4-13.6 / 7.0-7.5 |
+| `git status`, first | 3.2-3.3 / 45.5* | 3.2 / 44.8* | 3.1-3.2 / 9.4 |
+| `git status`, repeated | 1.34-1.46 / 1.77-1.80 | 1.41-1.44 / 1.71-1.75 | 1.40-1.44 / 1.74-1.80 |
+| memory in use after `rg`, GiB | 53.8 / 12.2 | 31.7 / 12.1 | 15.5 / 12.4 |
+| of which page cache | 46.4 / 9.8 | 25.8 / 9.8 | 11.6 / 9.8 |
+| of which kernel slab, mostly inodes and dentries | 7.3 / 2.1 | 5.9 / 2.1 | 3.9 / 2.1 |
+| kernel inodes | 5.6M / 1.0M | 4.6M / 1.0M | 3.0M / 1.0M |
+
+\* These workspaces had last been mounted in the other inode mode, so git
+read every file again (see Inodes in [Differences from a
+checkout](#differences-from-a-checkout)); 9.4 s is the clean figure.
 
 Ten worktrees need 54 GiB to stay cached. While they fit, a repeated `rg`
 is faster in them than in workspaces, where every open is a round trip to
-gitfold. With 16 GiB they evict each other, and a repeated `rg` takes as
-long as the first. Workspaces share one cached copy and one kernel inode of
-each file unchanged from their bases, need about 12 GiB, and run the same
-under any limit. Their first `rg` and `find` are faster in any case; for
-`rg`, gitfold reads each unchanged file from git once for all ten. `git
-status` and a repeated `find` are faster in worktrees. Only the 16 GiB run
-gave a clean first `git status` in workspaces; the other runs took 45 s, as
-their workspaces had last been mounted in the other inode mode (see Inodes in [Differences from a
-checkout](#differences-from-a-checkout)). The gitfold daemon's memory is
-counted in the workspaces' column. Details:
+gitfold. With 32 or 16 GiB they evict each other, and a repeated `rg` takes
+nearly as long as the first. Workspaces share one cached copy and one kernel
+inode of each file unchanged from their bases, need about 12 GiB, and run
+about the same at all three sizes. Their first `rg` and `find` are faster
+in any case; for `rg`, gitfold reads each unchanged file from git once for
+all ten. `git status` and a repeated `find` are faster in worktrees. The
+gitfold daemon's memory is counted in the workspaces' figures. Details:
 [bench/RESULTS.md](../bench/RESULTS.md), "many workspaces against native
 worktrees".
 
