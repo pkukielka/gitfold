@@ -911,30 +911,37 @@ you), `maintenance.auto=false` (git's automatic maintenance off, gitfold's too),
 
 ### Many at once
 
-Ten workspaces or `git worktree`s of Chromium's `HEAD~1..10` (4.1 GiB of
-files each), all ten scanned at the same time: caches dropped, then `find`
-twice and `rg` twice; caches dropped again before `git status`. The machine
-has 62 GiB of RAM; to stand in for smaller ones, the same ran in cgroups
-limited to 32 and 16 GiB (`MemoryMax`, which counts page cache
-and kernel inodes). Seconds, fastest to slowest of the ten, worktrees /
-workspaces:
+Ten native `git worktree`s or ten gitfold workspaces of Chromium's
+`HEAD~1..10` (4.1 GiB of files each), all ten scanned at the same time:
+caches dropped, then `find` twice and `rg` twice; caches dropped again
+before `git status`. The machine has 62 GiB of RAM; to stand in for smaller
+ones, the same ran in cgroups limited to 32 and 16 GiB (`MemoryMax`, which
+counts page cache and kernel inodes). Seconds, fastest to slowest of the
+ten:
 
-| | 62 GiB | 32 GiB | 16 GiB |
-|---|---:|---:|---:|
-| `find . -type f`, first | 5.3-5.4 / 4.6 | 5.7-5.8 / 4.5 | 5.3-5.4 / 4.6 |
-| `find`, repeated | 0.62-0.63 / 1.09-1.10 | 0.61-0.63 / 1.06-1.07 | 0.62-0.63 / 1.05-1.07 |
-| `rg`, first | 13.7-13.8 / 9.8-9.9 | 13.9-14.0 / 9.8 | 13.8-13.9 / 9.9 |
-| `rg`, repeated | 4.2-5.8 / 5.1-7.5 | 13.1-13.4 / 7.3 | 13.4-13.6 / 7.0-7.5 |
-| `git status`, first | 3.2-3.3 / 45.5* | 3.2 / 44.8* | 3.1-3.2 / 9.4 |
-| `git status`, repeated | 1.34-1.46 / 1.77-1.80 | 1.41-1.44 / 1.71-1.75 | 1.40-1.44 / 1.74-1.80 |
-| memory in use after `rg`, GiB | 53.8 / 12.2 | 31.7 / 12.1 | 15.5 / 12.4 |
-| of which page cache | 46.4 / 9.8 | 25.8 / 9.8 | 11.6 / 9.8 |
-| of which kernel slab, mostly inodes and dentries | 7.3 / 2.1 | 5.9 / 2.1 | 3.9 / 2.1 |
-| kernel inodes | 5.6M / 1.0M | 4.6M / 1.0M | 3.0M / 1.0M |
+| 10 at once | `find`, first | `find`, repeated | `rg`, first | `rg`, repeated | `git status`, first | `git status`, repeated |
+|---|---:|---:|---:|---:|---:|---:|
+| native, 62 GiB | 5.3-5.4 | 0.62-0.63 | 13.7-13.8 | 4.2-5.8 | 3.2-3.3 | 1.34-1.46 |
+| gitfold, 62 GiB | 4.6 | 1.09-1.10 | 9.8-9.9 | 5.1-7.5 | 45.5* | 1.77-1.80 |
+| native, 32 GiB | 5.7-5.8 | 0.61-0.63 | 13.9-14.0 | 13.1-13.4 | 3.2 | 1.41-1.44 |
+| gitfold, 32 GiB | 4.5 | 1.06-1.07 | 9.8 | 7.3 | 44.8* | 1.71-1.75 |
+| native, 16 GiB | 5.3-5.4 | 0.62-0.63 | 13.8-13.9 | 13.4-13.6 | 3.1-3.2 | 1.40-1.44 |
+| gitfold, 16 GiB | 4.6 | 1.05-1.07 | 9.9 | 7.0-7.5 | 9.4 | 1.74-1.80 |
 
 \* These workspaces had last been mounted in the other inode mode, so git
 read every file again (see Inodes in [Differences from a
 checkout](#differences-from-a-checkout)); 9.4 s is the clean figure.
+
+Memory in use after the repeated `rg` (GiB; gitfold's includes its daemon):
+
+| 10 at once | in use | page cache | kernel slab, mostly inodes and dentries | kernel inodes |
+|---|---:|---:|---:|---:|
+| native, 62 GiB | 53.8 | 46.4 | 7.3 | 5.6M |
+| gitfold, 62 GiB | 12.2 | 9.8 | 2.1 | 1.0M |
+| native, 32 GiB | 31.7 (at the limit) | 25.8 | 5.9 | 4.6M |
+| gitfold, 32 GiB | 12.1 | 9.8 | 2.1 | 1.0M |
+| native, 16 GiB | 15.5 (at the limit) | 11.6 | 3.9 | 3.0M |
+| gitfold, 16 GiB | 12.4 | 9.8 | 2.1 | 1.0M |
 
 Ten worktrees need 54 GiB to stay cached. While they fit, a repeated `rg`
 is faster in them than in workspaces, where every open is a round trip to
@@ -943,8 +950,8 @@ nearly as long as the first. Workspaces share one cached copy and one kernel
 inode of each file unchanged from their bases, need about 12 GiB, and run
 about the same at all three sizes. Their first `rg` and `find` are faster
 in any case; for `rg`, gitfold reads each unchanged file from git once for
-all ten. `git status` and a repeated `find` are faster in worktrees. The
-gitfold daemon's memory is counted in the workspaces' figures. Details:
+all ten. `git status` and a repeated `find` are faster in worktrees.
+Details:
 [bench/RESULTS.md](../bench/RESULTS.md), "many workspaces against native
 worktrees".
 
