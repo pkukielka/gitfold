@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end test of the mount: mount and unmount (background, odd paths, a
 # stopped or failing daemon, -C), version, names that appear later, many packs,
-# prewarm.
+# prewarm, the untracked cache filled after it.
 # usage: tests/mount.sh (or with the others: tests/run.sh); sections as in
 # tests/lib.sh, each on a fresh repository (tests/fixture.sh).
 set -uo pipefail
@@ -211,6 +211,58 @@ check "the opt-out goes with the branch" fails G "$PW" config --get branch.pw4.g
 # then unmounted half-way.
 prewarm_story() { prewarm_walks_at_once_per_workspace_opt; gitfold_prewarm_a_mode_applied_to_an_ope; an_interrupted_unmount_prewarm_resumes_s; }
 
+the_untracked_cache_filled_after_the_walk() {
+# Claude Code's scan (`--no-optional-locks status`) uses an untracked cache in
+# the index but never writes one: the walk's end fills it.
+mkdir -p "$REPO/d/e"; echo x >"$REPO/d/e/f.txt"
+R add -A; R commit -qm dirs
+check "branch uc" "$BIN" -C "$REPO" branch uc
+mount_fs
+stat "$MNT/@main" "$MNT/uc" >/dev/null
+for _ in $(seq 200); do [ "$(grep -cE "untracked cache of $MNT/(@main|uc): filled" "$LOG")" -ge 2 ] && break; sleep 0.05; done
+SNAP_ADMIN=$(G "$MNT/@main" rev-parse --absolute-git-dir)
+WS_ADMIN=$(G "$MNT/uc" rev-parse --absolute-git-dir)
+check "filled for the snapshot" grep -q "untracked cache of $MNT/@main: filled" "$LOG"
+check "and the workspace" grep -q "untracked cache of $MNT/uc: filled" "$LOG"
+check "the snapshot's index has one" grep -qa UNTR "$SNAP_ADMIN/index"
+check "the workspace's too" grep -qa UNTR "$WS_ADMIN/index"
+eq "no copy or lock left" "" "$(ls "$SNAP_ADMIN" "$WS_ADMIN" | grep -E 'gitfold-untracked|\.lock')"
+scan() { G "$1" -c core.fsmonitor= --no-optional-locks status --porcelain --untracked-files=normal; }
+echo n >"$MNT/uc/d/e/new.txt"; mkdir "$MNT/uc/d/n"; echo n >"$MNT/uc/d/n/g.txt"
+eq "a scan served from it sees new files" "?? d/e/new.txt
+?? d/n/" "$(scan "$MNT/uc")"
+rm -r "$MNT/uc/d/e/new.txt" "$MNT/uc/d/n"
+eq "and their removal" "" "$(scan "$MNT/uc")"
+eq "a snapshot's scan is clean" "" "$(scan "$MNT/@main")"
+# A second name of the commit has its own registration, so its own index:
+# each filled for its own path, neither warning.
+R tag same main
+stat "$MNT/@same" >/dev/null
+for _ in $(seq 200); do grep -q "untracked cache of $MNT/@same: filled" "$LOG" && break; sleep 0.05; done
+SAME_ADMIN=$(G "$MNT/@same" rev-parse --absolute-git-dir)
+check "two names of a commit: two registrations" test "$SAME_ADMIN" != "$SNAP_ADMIN"
+check "each filled" sh -c "grep -qa UNTR '$SNAP_ADMIN/index' && grep -qa UNTR '$SAME_ADMIN/index'"
+eq "no warning in either" "" "$(scan "$MNT/@main" 2>&1; scan "$MNT/@same" 2>&1)"
+# core.untrackedCache=false: git would drop one, none is filled.
+R config core.untrackedCache false
+R tag off main
+stat "$MNT/@off" >/dev/null
+for _ in $(seq 200); do grep -q "prewarm done for $MNT/@off" "$LOG" && break; sleep 0.05; done
+sleep 0.5
+check "none with core.untrackedCache=false" fails grep -qa UNTR "$(G "$MNT/@off" rev-parse --absolute-git-dir)/index"
+check "nor said" fails grep -q "untracked cache of $MNT/@off" "$LOG"
+R config --unset core.untrackedCache
+unmount_fs
+# Mounted elsewhere: git stamps the cache with the work tree's path, and would
+# warn on every scan; it is dropped (and the walk, off here, fills it again).
+MNT=$T/mnt2; mkdir -p "$MNT"
+mount_fs --prewarm none
+eq "mounted elsewhere: no warning" "" "$(scan "$MNT/uc" 2>&1)"
+check "the old path's cache dropped" fails grep -qa UNTR "$WS_ADMIN/index"
+unmount_fs
+check "remove uc" "$BIN" -C "$REPO" remove uc --force
+}
+
 unmount_of_a_stopped_daemon() {
 mount_fs
 kill -STOP $PID
@@ -365,6 +417,7 @@ section "unmount: paths, odd repository names, the daemon's directory" unmount_p
 section "names that appear later, and negative entries" names_that_appear_later_and_negative_ent
 section "many packs added while mounted" many_packs_added_while_mounted
 section "prewarm: walks, per-workspace modes, an interrupted unmount" prewarm_story
+section "the untracked cache filled after the walk" the_untracked_cache_filled_after_the_walk
 section "unmount of a stopped daemon" unmount_of_a_stopped_daemon
 section "version" version
 section "an unmount that fails lets prewarm resume" an_unmount_that_fails_lets_prewarm_resum

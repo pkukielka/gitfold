@@ -37,9 +37,9 @@ use super::workspace::Workspace;
 use crate::git;
 use crate::git::index::{IndexWriter, StatInfo};
 use crate::git::promisor;
-use crate::git::worktree;
+use crate::git::{untracked, worktree};
 use crate::inode;
-use crate::prewarm::{self, Prewarm};
+use crate::prewarm::{self, Prewarm, Spawned};
 use crate::refusal::Refusal;
 use crate::settings;
 use crate::state::StateDir;
@@ -255,6 +255,7 @@ impl Workspaces {
     pub fn walk(&self, name: &str) {
         prewarm::spawn(
             self.mount_point.join(name),
+            None,
             self.prewarm,
             self.prewarm_threads,
         );
@@ -266,8 +267,15 @@ impl Workspaces {
         if self.prewarm == Prewarm::None || self.get_open(branch).is_none() {
             return;
         }
-        let mode = self.branch_mode(branch);
-        prewarm::spawn(self.mount_point.join(branch), mode, self.prewarm_threads);
+        self.spawn_walk(branch, self.branch_mode(branch));
+    }
+
+    /// Walks the workspace of `branch` in `mode`, then fills its untracked
+    /// cache (`prewarm::spawn`).
+    pub(super) fn spawn_walk(&self, branch: &str, mode: Prewarm) -> Spawned {
+        let admin = StateDir::of(&self.common_dir, branch).admin;
+        let path = self.mount_point.join(branch);
+        prewarm::spawn(path, Some(admin), mode, self.prewarm_threads)
     }
 
     /// The prewarm mode of the workspace of `branch`: its own if set, else the
@@ -608,7 +616,7 @@ impl Workspaces {
         // HEAD points at, the branch tip: that is the base for a new workspace,
         // and if the registration was deleted after commits made here, the tip's
         // files are the ones upper holds (the old base would show them as changed).
-        worktree::register_branch(&admin, branch, &path.join(".git"), |index| {
+        let moved = worktree::register_branch(&admin, branch, &path.join(".git"), |index| {
             // Read again: the branch may have moved since it was loaded above
             // (the tree is then base's, as in backoff: no fetch here).
             let tip = git::branch_tip(branch).ok();
@@ -626,6 +634,9 @@ impl Workspaces {
             crate::fsutil::write_atomic(index, &writer.finish())
         })
         .map_err(|e| fail("registering worktree", e))?;
+        if moved && let Err(e) = untracked::drop_moved(&admin) {
+            warn!("workspace {branch}: keeping the untracked cache of its old path: {e:#}");
+        }
         info!(
             "workspace {branch}: {} at {}",
             if created { "created" } else { "resumed" },
