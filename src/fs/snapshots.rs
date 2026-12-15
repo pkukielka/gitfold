@@ -30,6 +30,8 @@ pub struct Snapshot {
     /// Content of the virtual `.git` file in the snapshot root.
     pub gitfile: Arc<Vec<u8>>,
     dirs: Arc<[DirRec]>,
+    /// The registration's admin directory.
+    admin: PathBuf,
 }
 
 struct Root {
@@ -107,9 +109,14 @@ impl Snapshots {
 
     /// Walks open snapshot `name` (see `prewarm`) again.
     pub fn prewarm(&self, name: &[u8]) {
-        if self.existing(name).is_some() {
+        let ino = self.existing(name);
+        let Some(inode::Ino::Dir { slot, .. }) = ino.and_then(inode::decode) else {
+            return;
+        };
+        if let Ok(snapshot) = self.get(slot) {
             let path = self.mount_point.join(OsStr::from_bytes(name));
-            prewarm::spawn(path, self.prewarm, self.prewarm_threads);
+            let walk = Some(snapshot.admin.clone());
+            prewarm::spawn(path, walk, self.prewarm, self.prewarm_threads);
         }
     }
 
@@ -249,6 +256,7 @@ impl Snapshots {
             }
             None => self.create(store, spec, commit, loaded, &path)?,
         };
+        let walk = snapshot.admin.clone();
         let slot = {
             let mut list = self.list.write();
             list.push(Some(Arc::new(snapshot)));
@@ -259,7 +267,7 @@ impl Snapshots {
             root.names.push((name.to_vec(), slot));
             root.mtime = SystemTime::now();
         }
-        prewarm::spawn(path, self.prewarm, self.prewarm_threads);
+        prewarm::spawn(path, Some(walk), self.prewarm, self.prewarm_threads);
         Ok(inode::dir(slot, 0))
     }
 
@@ -332,6 +340,7 @@ impl Snapshots {
             commit,
             gitfile: Arc::new(gitfile),
             dirs,
+            admin,
         };
         Ok((snapshot, written))
     }

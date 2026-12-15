@@ -11,13 +11,21 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use clap::ValueEnum;
 use log::{info, warn};
 use parking_lot::Mutex;
+
+use crate::git::{cmd, untracked};
+
+/// Admin directories a fill works on: one fill at a time per index (a walk
+/// stopped while filling may overlap the next walk of its root), each on the
+/// same copy.
+static FILLING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static FILLED: parking_lot::Condvar = parking_lot::Condvar::new();
 
 /// How a freshly opened snapshot or workspace is walked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -49,6 +57,9 @@ struct Walker {
     pid: u32,
     /// None where the kernel has no pidfds (before 5.3): then by pid.
     pidfd: Option<OwnedFd>,
+    /// Reaped while still listed (a fill follows the walk, `reap`): its pid
+    /// may name another process.
+    reaped: bool,
 }
 
 impl Walker {
@@ -56,12 +67,19 @@ impl Walker {
         // SAFETY: pidfd_open returns a new fd, or -1.
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
         let pidfd = (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as RawFd) });
-        Walker { pid, pidfd }
+        Walker {
+            pid,
+            pidfd,
+            reaped: false,
+        }
     }
 
     /// Sends it SIGTERM: through its pidfd, by pid where that can't be done
     /// (no pidfd, or a policy refusing the call), not once it is gone.
     fn terminate(&self) {
+        if self.reaped {
+            return;
+        }
         if let Some(fd) = &self.pidfd {
             let sent = unsafe {
                 libc::syscall(
@@ -81,8 +99,11 @@ impl Walker {
         unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGTERM) };
     }
 
-    /// Whether it exited (a pidfd turns readable then).
+    /// Whether it exited (reaped, or a pidfd turns readable then).
     fn gone(&self) -> bool {
+        if self.reaped {
+            return true;
+        }
         match &self.pidfd {
             Some(fd) => {
                 let mut poll = libc::pollfd {
@@ -102,6 +123,9 @@ impl Walker {
 #[derive(Clone)]
 struct Walk {
     root: PathBuf,
+    /// For a worktree (a snapshot or workspace; not a view), its admin
+    /// directory: its untracked cache is filled after the walk (`after_walk`).
+    admin: Option<PathBuf>,
     mode: Prewarm,
     threads: usize,
 }
@@ -167,13 +191,16 @@ pub fn set_max_walks(n: usize) {
 /// unmount; not if a walk of `root` is known already. Not in the daemon itself:
 /// a daemon killed with SIGKILL while its own threads wait on requests to its
 /// mount never finishes dying, and the mount hangs; a separate walker's
-/// requests just fail once the daemon is gone, and it exits.
-pub fn spawn(root: PathBuf, mode: Prewarm, threads: usize) -> Spawned {
+/// requests just fail once the daemon is gone, and it exits. Then, for a
+/// worktree (`admin`, its admin directory), fills its untracked cache (see
+/// `after_walk`).
+pub fn spawn(root: PathBuf, admin: Option<PathBuf>, mode: Prewarm, threads: usize) -> Spawned {
     if mode == Prewarm::None {
         return Spawned::Known;
     }
     let walk = Walk {
         root,
+        admin,
         mode,
         threads,
     };
@@ -282,10 +309,7 @@ fn launch(walks: Vec<(u64, Walk)>) {
     // keep failing (process limits) go through a long queue one by one.
     let mut pending = VecDeque::from(walks);
     while let Some((id, walk)) = pending.pop_front() {
-        let wanted = |state: &Walks| {
-            let at = state.starting.iter().position(|s| s.id == id);
-            at.is_some_and(|at| !state.starting[at].cancelled) && !state.stopped
-        };
+        let wanted = |state: &Walks| wanted(state, id);
         {
             // Stopped before its process is made: none is.
             let mut state = WALKS.lock();
@@ -309,11 +333,10 @@ fn launch(walks: Vec<(u64, Walk)>) {
         let mut state = WALKS.lock();
         let child = match spawned {
             Ok(child) if wanted(&state) => Some(child),
-            Ok(mut child) => {
+            Ok(child) => {
                 // Stopped meanwhile: stop it now, unlocked.
                 drop(state);
-                unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-                let _ = child.wait();
+                stop_child(child);
                 state = WALKS.lock();
                 None
             }
@@ -376,12 +399,24 @@ fn launch(walks: Vec<(u64, Walk)>) {
     }
 }
 
-/// Waits for walker `child` (start `id`) to exit, unlists it, and starts the next
+/// Marks walk `id`'s process, if listed, as reaped: not to be signalled.
+fn reaped(id: u64) {
+    let mut walks = WALKS.lock();
+    if let Some((_, walker, _)) = walks.running.iter_mut().find(|(i, _, _)| *i == id) {
+        walker.reaped = true;
+    }
+}
+
+/// Waits for walker `child` (start `id`) to exit, then, if it walked to the
+/// end, fills the untracked cache (`fill`); unlists it, and starts the next
 /// queued walks.
 fn reap(mut child: std::process::Child, id: u64) {
-    let killed = child
-        .wait()
-        .is_ok_and(|s| s.signal() == Some(libc::SIGTERM));
+    let status = child.wait();
+    reaped(id);
+    let killed = match status {
+        Ok(status) if status.success() => after_walk(id),
+        status => status.is_ok_and(|s| s.signal() == Some(libc::SIGTERM)),
+    };
     let next = {
         let mut walks = WALKS.lock();
         let ours = walks.running.iter().any(|(i, _, _)| *i == id);
@@ -402,6 +437,187 @@ fn reap(mut child: std::process::Child, id: u64) {
         next_walks(&mut walks)
     };
     launch(next);
+}
+
+/// After walk `id`, while it is still listed (not stopped meanwhile): fills
+/// its worktree's untracked cache, if it has a worktree (see
+/// `git::untracked`). git runs in the walk's slot, as a child of the daemon
+/// (removals don't count those as users), stopped as the walker would be: it
+/// takes the walker's place in `running`. Returns whether the walk was stopped
+/// before git started; git stopped from outside counts as a failed fill (a
+/// stopper unlists the walk first, so a kill seen by `reap` stays the
+/// walker's).
+fn after_walk(id: u64) -> bool {
+    let walk = {
+        let walks = WALKS.lock();
+        (walks.running.iter())
+            .find(|(i, _, _)| *i == id)
+            .map(|(_, _, w)| w.clone())
+    };
+    let Some(Walk {
+        root,
+        admin: Some(admin),
+        ..
+    }) = walk
+    else {
+        return false;
+    };
+    let _filling = Filling::of(&admin, None);
+    fill(id, &root, &admin)
+}
+
+/// The one fill of an admin directory at a time (`FILLING`), until dropped;
+/// also held while the directory is deleted (`hold_fills`).
+pub struct Filling(PathBuf);
+
+impl Filling {
+    /// Waits for another holder of `admin` to let go, until `deadline` if
+    /// there is one (`None` then).
+    fn of(admin: &Path, deadline: Option<Instant>) -> Option<Filling> {
+        let mut filling = FILLING.lock();
+        while filling.iter().any(|a| a == admin) {
+            match deadline {
+                Some(at) if FILLED.wait_until(&mut filling, at).timed_out() => return None,
+                Some(_) => {}
+                None => FILLED.wait(&mut filling),
+            }
+        }
+        filling.push(admin.to_path_buf());
+        Some(Filling(admin.to_path_buf()))
+    }
+}
+
+impl Drop for Filling {
+    fn drop(&mut self) {
+        FILLING.lock().retain(|a| *a != self.0);
+        FILLED.notify_all();
+    }
+}
+
+/// How long a removal waits for the fill it stopped (`hold_fills`).
+const HOLD_FILLS_WAIT: Duration = Duration::from_secs(10);
+
+/// For a removal, which has stopped the worktree's walk (`stop_under`):
+/// waits, up to `HOLD_FILLS_WAIT`, for a fill in admin directory `admin` to
+/// end (it writes there), and keeps others out while the result is held, as
+/// the directory is deleted. Refused (in use, retried by `--wait`) if the
+/// fill doesn't end.
+pub fn hold_fills(admin: &Path) -> anyhow::Result<Filling> {
+    Filling::of(admin, Some(Instant::now() + HOLD_FILLS_WAIT)).ok_or_else(|| {
+        let why = format!(
+            "its untracked cache is still being filled after {HOLD_FILLS_WAIT:?} ({})",
+            admin.display()
+        );
+        crate::refusal::Refusal::InUse.error(why)
+    })
+}
+
+/// Fills the untracked cache of the worktree at `root` (walk `id`'s), with
+/// admin directory `admin`, on a copy of the index, put in place unless the
+/// index changed meanwhile. Called holding `Filling`: a removal of the admin
+/// directory waits for it (`hold_fills`). Returns whether the walk was stopped
+/// before git started.
+fn fill(id: u64, root: &Path, admin: &Path) -> bool {
+    let shown = root.display();
+    let started = Instant::now();
+    if untracked::disabled(admin) {
+        return false;
+    }
+    let fill = match untracked::Fill::prepare(admin) {
+        Ok(Some(fill)) => fill,
+        Ok(None) => return false,
+        Err(e) => {
+            warn!("untracked cache of {shown}: {e:#}");
+            return false;
+        }
+    };
+    let (failed, stopped) = match fill.command(root).map(|git| run_in_slot(id, git)) {
+        Ok(Some(Ok(out))) if out.status.success() => {
+            match fill.install() {
+                Ok(true) => info!(
+                    "untracked cache of {shown}: filled in {:?}",
+                    started.elapsed()
+                ),
+                Ok(false) => info!("untracked cache of {shown}: unchanged, or the index changed"),
+                Err(e) => warn!("untracked cache of {shown}: {e}"),
+            }
+            return false;
+        }
+        // Stopped: by a stopper (it unlisted the walk first), or from outside.
+        Ok(Some(Ok(out))) if out.status.signal() == Some(libc::SIGTERM) => (None, false),
+        Ok(Some(Ok(out))) => {
+            let failed = cmd::Failed {
+                args: "status".to_string(),
+                status: out.status,
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            };
+            (Some(failed.to_string()), false)
+        }
+        Ok(Some(Err(e))) => (Some(e.to_string()), false),
+        Ok(None) => (None, true),
+        Err(e) => (Some(format!("{e:#}")), false),
+    };
+    if let Some(failed) = failed {
+        warn!("untracked cache of {shown}: {failed}");
+    }
+    fill.abandon();
+    stopped
+}
+
+/// Runs `git` in walk `id`'s slot and waits for it; None if the walk was
+/// stopped meanwhile (git, if started, stopped then). As `launch` starts a
+/// walker: the walk is `starting` while git is spawned, so stoppers wait for
+/// it, then git takes the walker's place in `running`, stopped as it would be.
+fn run_in_slot(id: u64, mut git: Command) -> Option<std::io::Result<Output>> {
+    {
+        let mut walks = WALKS.lock();
+        let at = walks.running.iter().position(|(i, _, _)| *i == id)?;
+        let (_, _, walk) = walks.running.remove(at);
+        walks.starting.push(Starting {
+            id,
+            walk,
+            cancelled: false,
+        });
+    }
+    let spawned = git.spawn();
+    let mut walks = WALKS.lock();
+    let at = walks.starting.iter().position(|s| s.id == id);
+    let wanted = wanted(&walks, id);
+    match (spawned, at) {
+        (Ok(git), Some(at)) if wanted => {
+            let start = walks.starting.remove(at);
+            walks.running.push((id, Walker::of(git.id()), start.walk));
+            drop(walks);
+            let out = git.wait_with_output();
+            reaped(id);
+            Some(out)
+        }
+        (Ok(git), _) => {
+            // Listed until stopped: the stoppers wait for that.
+            drop(walks);
+            stop_child(git);
+            WALKS.lock().starting.retain(|s| s.id != id);
+            None
+        }
+        (Err(e), _) => {
+            walks.starting.retain(|s| s.id != id);
+            wanted.then_some(Err(e))
+        }
+    }
+}
+
+/// Whether walk `id`, `starting`, is still wanted: not cancelled, nor all
+/// walks stopped.
+fn wanted(walks: &Walks, id: u64) -> bool {
+    let at = walks.starting.iter().position(|s| s.id == id);
+    at.is_some_and(|at| !walks.starting[at].cancelled) && !walks.stopped
+}
+
+/// SIGTERMs `child`, a process no longer wanted, and reaps it. Not under
+/// `WALKS`' lock.
+fn stop_child(mut child: Child) {
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    let _ = child.wait();
 }
 
 /// Stops the running walkers, and any later one from starting: they keep the
@@ -525,7 +741,9 @@ pub fn stop_under(path: &Path) -> bool {
 
 /// Stops the walkers of this user working below `mountpoint` (`gitfold
 /// prewarm-walk <root>` processes of the same binary name), for `gitfold
-/// unmount`.
+/// unmount`. Not a fill's git (`after_walk`), which isn't told apart from the
+/// user's: it ends by itself, in about a second on Chromium (longer on an
+/// index gone stale, which git re-hashes).
 pub fn stop_below(mountpoint: &Path) {
     let mut walkers = Vec::new();
     let is_walker = |dir: &Path| {
@@ -665,6 +883,7 @@ mod tests {
     fn walk(root: &str) -> Walk {
         Walk {
             root: PathBuf::from(root),
+            admin: None,
             mode: Prewarm::Meta,
             threads: 1,
         }
@@ -701,6 +920,7 @@ mod tests {
                 Walker {
                     pid: 7,
                     pidfd: None,
+                    reaped: false,
                 },
                 walk("/m/run"),
             )],

@@ -155,6 +155,7 @@ Then, per request (`fs/workspace/`):
 | `src/git/mod.rs` | thread-local gitoxide handles, tree, blob and ref access, `info/exclude` |
 | `src/git/cmd.rs` | running git itself (`command`, `run`, `output`) |
 | `src/git/index.rs` | streaming index v4 writer (with cache tree), stat info |
+| `src/git/untracked.rs` | filling a worktree's untracked cache after its prewarm walk: `git status` on a copy of the index, exchanged into place (`renameat2`), not under `index.lock`; dropping a cache stamped with an old path |
 | `src/git/worktree.rs` | worktree registrations (snapshots, workspaces), base pin refs, git idle check |
 | `src/lock.rs` | the repository lock, held by a mounted daemon and by commands working on stored state unmounted |
 | `src/git/promisor.rs` | partial clones: fetching what a tree load misses from the promisor remotes |
@@ -1171,6 +1172,68 @@ walk. `meta` (default) lists every directory and stats it afterwards
 [caching](#kernel-caching-does-the-heavy-lifting)); `content` also reads and
 stats every file.
 
+After a walk of a snapshot or workspace ends, the daemon fills its untracked
+cache (`git/untracked.rs`): it runs `git -c core.untrackedCache=true status
+--untracked-files=normal` there on a copy of the index (`GIT_INDEX_FILE`), and
+puts the copy in place if git changed it and nobody changed the index meanwhile,
+by an atomic exchange (`renameat2`) checked afterwards, not under
+`index.lock`. git takes that lock as a command starts and fails at once if it
+is taken; the fill is a git nobody started, so, as git asks of background
+tools (`--no-optional-locks`), it never holds the lock, and needs no
+coordination with the git gitfold runs itself (`branch --from`'s merge,
+`parent --update`'s rebase). Accepted: a git that reads the index within the
+exchange's few syscalls, just after another wrote it, reads the fill's, and
+may write back what that lacks (a change just staged); under `index.lock` it
+would instead fail a git started in that instant, which stopped a `git
+merge` and could stop a rebase half-way (where the file system can't
+exchange, NFS, nothing is filled). git stamps the cache with the work tree's
+path, and warns ("untracked cache is disabled on this system or location")
+under any other: so each snapshot name has its own registration and index
+(`gitfold-@<rev>`), and git drops the cache when a fork copies an index or a
+workspace's mount point changed. git runs in the walk's slot as a child of
+the daemon, so stopping walks stops it and removals don't count it as a user;
+a removal waits for the fill it stopped before deleting the admin directory
+(`prewarm::hold_fills`). Not with `core.untrackedCache=false` (git would drop
+the cache), with `core.fsmonitor` set (the fill runs git without the monitor,
+whose token the written index would lose), nor where nothing is walked
+(`--prewarm none`). Two costs are
+accepted. A workspace index gone stale (stat data unlike the mount's) makes
+git re-hash the files whose stat changed, reading their content even after a
+`meta` walk (about 30 s on Chromium, in the background); the index git writes
+then serves every later scan. And `gitfold unmount`, when it stops walkers
+itself (`stop_below`), finds only walkers, not a fill's git, which then ends
+by itself.
+
+**Why the untracked cache:** most of a warm `git status` is listing every
+directory for untracked files, not the `lstat`s (the kernel answers those). With
+the cache, git lists only directories whose mtime changed. Claude Code's scan
+after every Bash command (`--no-optional-locks status`, fsmonitor off) uses a
+cache it finds in the index (`core.untrackedCache` defaults to `keep`) but never
+writes the index, so it can't fill one; nor can it refresh stat data that went
+stale (a workspace created with the other `--share-inodes` setting re-hashed
+every file on each scan: 15 s on Chromium, which Claude Code kills after
+about 2 s). A snapshot's index is written anew at every open. Chromium (512k
+files), Claude Code's scan, cold / warm: 2.5 s / 0.8 s before, 1.0 s / 0.37 s
+with the cache; the fill takes 1.2 s after a snapshot's walk. A copy, not the
+index itself: `git status` holds `index.lock` for its whole run, and a git
+command in the workspace meanwhile would fail on it.
+
+**Measured and set aside** (issue #87, items 9-10; Chromium, cold / warm, with
+the untracked cache):
+
+- *A virtual, assume-valid `.git` for snapshots:* every entry `CE_VALID`, so git
+  skips the `lstat`s: 0.8 s / 0.37 s, no gain warm. A virtual admin directory
+  would also lose what the registration gives (`git worktree list`, the commit
+  kept from `gc`, writes such as `FETCH_HEAD`), and git reads no config there.
+  The flag alone would be one bit in the index gitfold writes.
+- *Serving git's fsmonitor protocol for workspaces:* a hook that always answered
+  "nothing changed" gave 0.31 s / 0.29 s, but only to git run without Claude
+  Code's `-c core.fsmonitor=`. It would need a complete change log per
+  workspace: one missed change, and `git status` hides an edit. git 2.54 has no
+  fsmonitor daemon on Linux, so `core.fsmonitor=true` there is a hook-less
+  fallback that costs every repository, native ones too (0.50 s against 0.38 s
+  on a Chromium workspace): not something to override per worktree.
+
 **Why:** listing every directory makes the kernel create every inode and
 dentry. That matters most for `git status`, which `lstat`s every index entry
 before it reads any directory, so readdirplus can't help it and each entry would
@@ -1772,6 +1835,7 @@ write, the settings and the lock are git's, as for `git maintenance`.
 | Every load on the pool; a request thread per CPU | a pool wake per small file (scan 30% slower than with a 16 KiB threshold); request-queue contention | [caching](#kernel-caching-does-the-heavy-lifting) |
 | Content prewarm by default | page cache = tree size | [prewarm](#prewarm-instead-of-tricks) |
 | Answering searches with `git grep` | silently wrong results, not faster | [prewarm](#prewarm-instead-of-tricks) |
+| Virtual assume-valid `.git` for snapshots; serving fsmonitor | no warm gain over the untracked cache; fsmonitor misses Claude Code's scan and needs a complete change log | [prewarm](#prewarm-instead-of-tricks) |
 | gitoxide caches | ~1.9 GB, no speedup | [memory](#memory-hygiene) |
 | Holding `creating` across a fork | every open waited for a copy | [forks](#forks-commands-on-a-workspaces-stored-state) |
 | Read tracking on by default | `R` lines are for several agents on one repository | [overlaps](#overlaps-reads-from-claude-codes-hook-writes-from-stored-state) |

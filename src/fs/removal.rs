@@ -18,8 +18,9 @@ use super::views::Views;
 use super::workspace::Workspace;
 use super::workspaces::Workspaces;
 use crate::fs::workspace;
+use crate::git::worktree;
 use crate::refusal::Refusal;
-use crate::state::retire;
+use crate::state::{StateDir, retire};
 use crate::store::Store;
 use crate::{mount_table, prewarm, procs};
 
@@ -60,6 +61,9 @@ impl Removal {
                 }
                 self.snapshots
                     .remove(name.as_bytes(), refuse_if_used, |open| {
+                        // Its fill stopped (`refuse_if_used`): it ends soon.
+                        let admin = worktree::snapshot_admin_dir(&self.common_dir, rev);
+                        let _fills = prewarm::hold_fills(&admin)?;
                         retire::remove_snapshot_registration(&self.common_dir, rev, false, open)
                     })
                     .map(|(done, open)| match open {
@@ -110,6 +114,8 @@ impl Removal {
         }
         self.workspaces.remove(branch, refuse_if_used, |ws| {
             let ignored = self.check_workspace(branch, force, ws)?;
+            // Its fill stopped (`refuse_if_used`): it ends soon.
+            let _fills = prewarm::hold_fills(&StateDir::of(common_dir, branch).admin)?;
             let done = retire::delete_workspace(common_dir, branch, ignored)?;
             // Still held: a workspace of that name made anew keeps its own.
             self.views.workspace_removed(branch);
@@ -192,8 +198,10 @@ impl Removal {
 
     /// Fails, naming them, if processes use something at or below `path`
     /// (workspace or snapshot `name`). This daemon's own children don't
-    /// count: its prewarm walkers (stopped by a removal), also one just started
-    /// and not listed yet; nothing else it starts uses the mount.
+    /// count: its prewarm walkers and the git filling an untracked cache after
+    /// one (stopped by a removal), also one just started and not listed yet;
+    /// nothing else it starts uses the mount. Processes that git starts in
+    /// turn (a filter, a submodule's git) would count.
     fn refuse_if_used(&self, path: &Path, name: &str) -> Result<()> {
         let daemon_pid = std::process::id();
         let mut users = procs::users(&self.mount_point, path);

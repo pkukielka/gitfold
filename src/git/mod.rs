@@ -13,6 +13,7 @@ pub mod cmd;
 pub mod index;
 pub mod promisor;
 pub mod rebase;
+pub mod untracked;
 pub mod worktree;
 
 use std::cell::RefCell;

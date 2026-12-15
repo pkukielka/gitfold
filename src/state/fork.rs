@@ -22,7 +22,7 @@ use anyhow::{Context, Result, ensure};
 use super::task::TaskDir;
 use crate::fsutil::{self, Unreadable};
 use crate::git;
-use crate::git::worktree;
+use crate::git::{untracked, worktree};
 use crate::refusal::Refusal;
 use crate::settings;
 use crate::state::{self, StateDir};
@@ -246,12 +246,13 @@ fn register(
     };
     // Moved into place, not read and written again: at 1M files it is 100 MB+.
     let index = |path: &Path| fsutil::rename_synced(&copied, path);
-    worktree::register_branch(to_admin, to, &gitfile, index)?;
+    let moved = worktree::register_branch(to_admin, to, &gitfile, index)?;
     // Still there if the registration existed already (and kept its index).
-    match fs::remove_file(&copied) {
-        Err(e) if !fsutil::not_found(&e) => return Err(e.into()),
-        _ => {}
-    }
+    let moved_in = match fs::remove_file(&copied) {
+        Ok(()) => false,
+        Err(e) if fsutil::not_found(&e) => true,
+        Err(e) => return Err(e.into()),
+    };
     // With `core.splitIndex`, the index refers to a shared index file next to
     // it. git never changes one, and keeps old ones for weeks, so linking them
     // after the copy is enough.
@@ -263,6 +264,14 @@ fn register(
                 fs::copy(&src, &dst)?;
             }
         }
+    }
+    // The index names another path in its untracked cache: the source's
+    // (copied in), or the old mount point's (a registration kept). Kept, if it
+    // can't be dropped: git only warns of it, and the fork's walk replaces it.
+    if (moved_in || moved)
+        && let Err(e) = untracked::drop_moved(to_admin)
+    {
+        log::warn!("{to}: keeping an untracked cache made for another path: {e:#}");
     }
     Ok(())
 }
