@@ -139,10 +139,7 @@ fn fresh(entry: &fs::DirEntry) -> bool {
 
 /// Removes file `path`, if it exists.
 fn remove(path: &std::path::Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Err(e) if !crate::fsutil::not_found(&e) => Err(e.into()),
-        _ => Ok(()),
-    }
+    Ok(crate::fsutil::remove_if_exists(path)?)
 }
 
 #[cfg(test)]

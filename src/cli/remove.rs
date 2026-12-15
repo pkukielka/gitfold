@@ -1,7 +1,6 @@
 //! `gitfold remove` (a workspace, or a snapshot's registration) and `gitfold
 //! prune`, unmounted under the repository lock or by the daemon.
 
-use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -13,7 +12,7 @@ use crate::git;
 use crate::git::worktree;
 use crate::refusal::Refusal;
 use crate::state::retire::{
-    check_name, check_workspace, delete_workspace, removable_workspace, remove_dir,
+    check_name, check_workspace, delete_workspace, removable_workspace,
     remove_snapshot_registration,
 };
 use crate::store::Store;
@@ -91,9 +90,7 @@ fn remove_once(common_dir: &Path, name: &str, force: bool, check: bool) -> Resul
     };
     super::local_or_daemon(common_dir, &request, "removal", || {
         if let Some(rev) = name.strip_prefix('@') {
-            let commit = git::resolve(rev)
-                .map_err(|e| Refusal::NotFound.error(format!("no snapshot @{rev}: {e:#}")))?;
-            return remove_snapshot_registration(common_dir, rev, &commit.id, false, check);
+            return remove_snapshot_registration(common_dir, rev, check, None);
         }
         let store = Store::default();
         let caught_up = || catch_up(&store, common_dir, name);
@@ -109,21 +106,8 @@ fn remove_once(common_dir: &Path, name: &str, force: bool, check: bool) -> Resul
 pub fn prune(repo: &Path) -> Result<()> {
     let common_dir = git::init(repo)?;
     let _lock = exclusive(&common_dir)?;
-    let mut removed = 0;
-    let dir = common_dir.join("worktrees");
-    let entries = match fs::read_dir(&dir) {
-        Ok(entries) => entries.collect(),
-        // None yet: nothing registered.
-        Err(e) if crate::fsutil::not_found(&e) => Ok(Vec::new()),
-        Err(e) => Err(e),
-    };
-    for entry in entries.with_context(|| format!("reading {}", dir.display()))? {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if worktree::is_snapshot_registration(&name) {
-            remove_dir(&entry.path())?;
-            removed += 1;
-        }
-    }
+    let removed =
+        worktree::remove_snapshot_registrations(&common_dir, worktree::is_snapshot_registration)?;
     outln!("removed {removed} snapshot registrations")?;
     Ok(())
 }

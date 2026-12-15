@@ -19,7 +19,13 @@ check "existing branch refused" fails "$BIN" -C "$REPO" branch two
 
 list() {
 eq "nothing yet" "no workspaces" "$("$BIN" -C "$REPO" list 2>/dev/null)"
+# Named after its commit, before 0.7; and a worktree of the user's named alike.
+mkdir -p "$COMMON/worktrees/gitfold-0123456789ab" "$COMMON/worktrees/gitfold-ba9876543210"
+echo "managed by gitfold" >"$COMMON/worktrees/gitfold-0123456789ab/locked"
 mount_fs
+check "a snapshot registration named as before 0.7 removed at the mount" test ! -e "$COMMON/worktrees/gitfold-0123456789ab"
+check "not one gitfold didn't make" test -d "$COMMON/worktrees/gitfold-ba9876543210"
+rm -r "$COMMON/worktrees/gitfold-ba9876543210"
 W1=$MNT/agent/one; W2=$MNT/two
 echo changed >>"$W1/a.txt"; rm "$W1/d/b.txt"; echo new >"$W1/new.txt"
 echo x >>"$W2/a.txt"; G "$W2" commit -qam x
@@ -117,13 +123,21 @@ eq "list empty again" "no workspaces" "$("$BIN" -C "$REPO" list 2>/dev/null)"
 }
 
 prune() {
-check "snapshot registration exists" sh -c "ls '$COMMON/worktrees' | grep -q '^gitfold-[0-9a-f]\{12\}$'"
+check "snapshot registration exists" sh -c "ls '$COMMON/worktrees' | grep -q '^gitfold-@'"
+mkdir "$COMMON/worktrees/gitfold-0123456789ab"   # named after its commit, before 0.7
+echo "managed by gitfold" >"$COMMON/worktrees/gitfold-0123456789ab/locked"
+mkdir "$COMMON/worktrees/gitfold-@user"   # the user's, named alike
+echo "$T/elsewhere/.git" >"$COMMON/worktrees/gitfold-@user/gitdir"
 chmod 000 "$COMMON/worktrees"
 out=$("$BIN" -C "$REPO" prune 2>&1); rc=$?
 chmod 755 "$COMMON/worktrees"
 eq "registrations that can't be read: an error, not \"removed 0\"" "1 no" "$rc $(grep -q 'removed 0' <<<"$out" && echo yes || echo no)"
 check "prune" "$BIN" -C "$REPO" prune
-check "snapshot registrations gone" sh -c "! ls '$COMMON/worktrees' 2>/dev/null | grep -q '^gitfold-'"
+check "snapshot registrations gone" sh -c "! ls '$COMMON/worktrees' 2>/dev/null | grep -v '^gitfold-@user$' | grep -q '^gitfold-'"
+check "not one gitfold didn't make" test -d "$COMMON/worktrees/gitfold-@user"
+check "nor removed as snapshot @user" fails "$BIN" -C "$REPO" remove @user
+check "it stays" test -f "$COMMON/worktrees/gitfold-@user/gitdir"
+rm -r "$COMMON/worktrees/gitfold-@user"
 check "git worktree list is clean" test "$(git -C "$REPO" worktree list | wc -l)" = 1
 mount_fs
 check "snapshot reopens after prune" test -f "$MNT/@HEAD/a.txt"
@@ -364,7 +378,7 @@ git init -q "$T/many"; mkdir "$T/many/d"
 for i in $(seq 3000); do echo $i >"$T/many/d/f$i"; done
 G "$T/many" add -A; G "$T/many" commit -qm many; R fetch -q "$T/many" HEAD:many
 MAIN=$(R rev-parse main)
-SNAPREG=$COMMON/worktrees/gitfold-$(R rev-parse --short=12 main)
+SNAPREG=$COMMON/worktrees/gitfold-@main
 mount_fs
 cat "$MNT/live5/a.txt" >/dev/null   # stored, not open in the next mount
 unmount_fs
@@ -391,11 +405,12 @@ kill $HOLDER; wait $HOLDER 2>/dev/null
 check "removed once the process left" "$BIN" -C "$REPO" remove nsx/live3
 check "it leaves its namespace" sh -c "! ls '$MNT/nsx' | grep -qx live3"
 out=$("$BIN" -C "$REPO" remove @main 2>&1)
-eq "a snapshot sharing its commit keeps the registration" yes "$(grep -q stays <<<"$out" && test -d "$SNAPREG" && echo yes)"
+eq "a snapshot sharing its commit: its own registration removed" yes "$(grep -q 'removed the registration' <<<"$out" && test ! -e "$SNAPREG" && echo yes)"
 check "the snapshot leaves the listing" sh -c "! ls '$MNT' | grep -qx @main"
 check "the other name still works" test -f "$MNT/@$MAIN/a.txt"
-check "removing the last name removes the registration" "$BIN" -C "$REPO" remove "@$MAIN"
-check "registration gone" test ! -e "$SNAPREG"
+check "with its registration" git -C "$MNT/@$MAIN" status --porcelain
+check "removing it removes its registration" "$BIN" -C "$REPO" remove "@$MAIN"
+check "registration gone" test ! -e "$COMMON/worktrees/gitfold-@$MAIN"
 check "a missing workspace refused" fails "$BIN" -C "$REPO" remove nonexistent
 for name in .. . ""; do
     check "'$name' refused while mounted" fails "$BIN" -C "$REPO" remove "$name"
@@ -407,8 +422,9 @@ out=$("$BIN" -C "$REPO" remove live4 2>&1)
 eq "a file open in a workspace refuses its removal" yes "$(grep -q 'sleep 30' <<<"$out" && echo yes)"
 kill $HOLDER; wait $HOLDER 2>/dev/null
 check "removed once it was closed" "$BIN" -C "$REPO" remove live4
-out=$("$BIN" -C "$REPO" remove @main 2>&1)
-eq "a snapshot not open, without a registration" yes "$(grep -q 'no registration' <<<"$out" && echo yes)"
+out=$("$BIN" -C "$REPO" remove @main 2>&1); rc=$?
+eq "a snapshot not open, without a registration: not found (3)" 3 "$rc"
+eq "  saying so" yes "$(grep -q 'not open, nothing registered' <<<"$out" && echo yes)"
 echo x >>"$MNT/many/d/f1"
 ( failed=0; for i in $(seq 2 3000); do stat "$MNT/many/d/f$i" >/dev/null 2>&1 || failed=$((failed+1)); done
   echo $failed >"$T/failed" ) & WALK=$!
@@ -427,6 +443,28 @@ check "after a crash, the new daemon takes requests (a stale socket replaced)" "
 check "it removed it from the mount" sh -c "! ls '$MNT' | grep -qx many"
 unmount_fs
 check "a snapshot registration removed unmounted" sh -c "'$BIN' -C '$REPO' remove @main && test ! -e '$SNAPREG'"
+OLDREG=$COMMON/worktrees/gitfold-$(R rev-parse main | cut -c1-12)
+mkdir "$OLDREG"; echo "managed by gitfold" >"$OLDREG/locked"
+check "one made before 0.7 removed unmounted" sh -c "'$BIN' -C '$REPO' remove @main && test ! -e '$OLDREG'"
+R branch stale
+mount_fs
+ls "$MNT/@stale" >/dev/null
+unmount_fs
+STALE=$COMMON/worktrees/gitfold-@stale
+echo x >"$STALE/ORIG_HEAD"; mkdir -p "$STALE/logs"; echo x >"$STALE/logs/HEAD"
+# HEAD moved by git in it (a commit made there): still registered for its commit.
+R rev-parse main >"$STALE/HEAD"
+mount_fs
+ls "$MNT/@stale" >/dev/null
+check "HEAD moved in a snapshot: git's files kept" test -e "$STALE/ORIG_HEAD"
+unmount_fs
+R update-ref refs/heads/stale "$(R commit-tree "stale^{tree}" -p stale -m moved)"
+mount_fs
+ls "$MNT/@stale" >/dev/null
+check "a name registered again for another commit: git's leftovers gone" test ! -e "$STALE/ORIG_HEAD"
+check "the reflog kept" test -e "$STALE/logs/HEAD"
+eq "registered for the new commit" "$(R rev-parse stale)" "$(cat "$STALE/HEAD")"
+unmount_fs
 check "'..' refused unmounted" fails "$BIN" -C "$REPO" remove ..
 check "remove live1" "$BIN" -C "$REPO" remove live1
 }

@@ -108,7 +108,7 @@ pub fn path_local(path: &[u8]) -> u64 {
     (fnv1a(path) & WS_LOCAL_MASK).max(1)
 }
 
-fn fnv1a<'a>(bytes: impl IntoIterator<Item = &'a u8>) -> u64 {
+pub(crate) fn fnv1a<'a>(bytes: impl IntoIterator<Item = &'a u8>) -> u64 {
     bytes.into_iter().fold(0xcbf29ce484222325, |h, &b| {
         (h ^ b as u64).wrapping_mul(0x100000001b3)
     })

@@ -68,6 +68,11 @@ pub fn run(options: Options) -> Result<()> {
     std::env::set_current_dir("/")?;
     // Held until the daemon exits (see `crate::lock::mount_lock`).
     let _lock = crate::lock::mount_lock(&common_dir)?;
+    match crate::git::worktree::remove_old_snapshot_registrations(&common_dir) {
+        Ok(0) => {}
+        Ok(n) => log::info!("removed {n} snapshot registrations named as before 0.7"),
+        Err(e) => log::warn!("removing snapshot registrations named as before 0.7: {e:#}"),
+    }
     log::info!(
         "gitfold {}: mounting {} at {}",
         crate::VERSION,

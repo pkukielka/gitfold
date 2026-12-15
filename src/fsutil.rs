@@ -83,6 +83,14 @@ pub fn not_found(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ENOTDIR)
 }
 
+/// Removes file `path`, if there is one.
+pub fn remove_if_exists(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if !not_found(&e) => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Sets `path`'s access and modification times (`None`: left as they are),
 /// not following a symlink.
 pub fn set_times(
