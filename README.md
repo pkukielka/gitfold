@@ -23,16 +23,15 @@ own branch and every reviewer any revision, side by side, without
 - **Costs only what you change.** A workspace stores just the files you edit,
   as plain files under `.git/gitfold/`, keeps them across unmounts and gitfold
   crashes, and drops them once you commit.
-- **Faster than worktrees that outgrow memory.** Ten Chromium checkouts hold
-  44 GB of files. On a 67 GB machine they evict each other from the page
-  cache, and ten `rg` at once take 13 s even when warm. Ten workspaces share
-  one cached copy of each unchanged file and take 8 s. See [Many at
-  once](docs/reference.md#many-at-once).
 - **Dozens side by side, in little memory.** Workspaces of nearby commits
-  share page cache and kernel inodes: ten Chromium workspaces used about 7 GB
-  of page cache and 1.0M kernel inodes, where ten worktrees would need 44 GB
-  and about 5.6M. Snapshots share them too. A Chromium workspace costs about
-  125 MB of daemon memory.
+  share one cached copy and one kernel inode of each unchanged file, as
+  snapshots do. Ten Chromium workspaces searched at once used 12 GiB of memory, the
+  gitfold daemon included; ten `git worktree`s used 54 GiB.
+- **Faster than worktrees that don't fit in memory.** With 16 or 32 GiB, ten
+  Chromium worktrees evict each other, and ten `rg` at once take over 13 s
+  even when repeated; in ten workspaces they take 7 s. With memory to spare,
+  repeated searches are faster in worktrees. See [Many at
+  once](docs/reference.md#many-at-once).
 - **Your repository, as is.** Works on your existing clone: no new clone, no
   server. Branches and commits are ordinary git.
 - **Agents building on each other's work.** A branch built on another takes
