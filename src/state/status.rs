@@ -581,8 +581,9 @@ pub fn forget_kept(common_dir: &Path, branch: &str) {
         .filter(|(n, line)| *n == 0 || !of_branch(&line.trim_end_matches('\n')))
         .map(|(_, line)| line)
         .collect();
-    // Not left saying what no longer holds, if it can't be written.
-    if crate::fsutil::write_atomic(&file, rest.as_bytes()).is_err() {
+    // Not left saying what no longer holds, if it can't be put in place
+    // (in place but its directory not synced will do).
+    if crate::fsutil::replace(&file, rest.as_bytes()).is_err() {
         let _ = fs::remove_file(&file);
     }
 }

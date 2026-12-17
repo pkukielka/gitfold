@@ -714,7 +714,7 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
                 (true, false) =>
                     "the mounted gitfold didn't tell them (it is older than this gitfold: mount \
                      again; or busy)",
-                (false, _) => "not mounted, and the gitfold last mounted left none",
+                (false, _) => "not mounted, and the gitfold last mounted left none that hold",
             }
         );
     }
