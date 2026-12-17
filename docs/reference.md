@@ -302,11 +302,11 @@ Watchers use inotify on the folder's directory, mounted or not.
 **Finish.** Push or merge the branch from anywhere, then remove the workspace
 with `gitfold remove <BRANCH>`, mounted or not (see
 [Cleaning up](#cleaning-up) for when it refuses). `gitfold list` shows the
-workspaces open in the mount (entered since it was mounted) and the branches
-they sit under, one of those not open itself with the note `not open`;
-`gitfold list -a` shows every stored workspace, as `list` does when nothing
-is mounted, and says on stderr how many it left out otherwise. For each it
-shows how many files each workspace has changed and deleted, and how many ignored
+workspaces open in the mount (used since it was mounted) and the branches
+they sit under, one of those not open itself with the note `not open`, and
+says on stderr how many workspaces it left out. `gitfold list -a` shows
+every stored workspace and the whole tree, as `list` does when nothing is
+mounted or the mount doesn't tell which are open. It shows how many files each workspace has changed and deleted, and how many ignored
 files (build output) it holds, how long ago it last changed (`last`: a file
 written, created or deleted, or a commit; a stalled agent stands out), with a
 note if its branch was deleted or its base is behind the branch tip (unmounted:

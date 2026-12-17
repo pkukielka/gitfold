@@ -81,7 +81,8 @@ enum Command {
     Branch(cli::branch::BranchArgs),
     /// List the workspaces and their changes.
     ///
-    /// For each: how many files it changed and deleted (uncommitted), how many
+    /// Mounted, those open in the mount (used since it was mounted) and what
+    /// they sit under; every one with -a, or with nothing mounted. For each: how many files it changed and deleted (uncommitted), how many
     /// ignored files it holds, its base commit, how long ago it last changed
     /// (a file written, created or deleted, or a commit), and notes (branch
     /// deleted, base behind). Branches built on others are shown as a tree,

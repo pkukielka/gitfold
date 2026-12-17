@@ -426,8 +426,9 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
     // Not open while others may be: what the table leaves out, or marks.
     let not_open = |branch: &str| mounted && open(branch) == Some(false);
     // The table: the open workspaces and what they sit under, unless all
-    // are asked for, or nothing is mounted (all show then).
-    let (rows, hidden) = match all || json || !mounted {
+    // are asked for, or which are open isn't known (nothing mounted, or
+    // what is didn't tell: all show then).
+    let (rows, hidden) = match all || json || told.is_none() {
         true => (rows, 0),
         false => open_rows(rows, |branch| !not_open(branch)),
     };

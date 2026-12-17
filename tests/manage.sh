@@ -123,7 +123,8 @@ eq "  not marked for it: nothing is mounted" "" "$(grep 'not open' <<<"$out")"
 # Mounted: only the open ones by default; all with -a, and in --json.
 mount_fs
 ls "$MNT/agent/one" >/dev/null
-out=$("$BIN" -C "$REPO" list 2>"$T/shut.err")
+shown() { out=$("$BIN" -C "$REPO" list 2>"$T/shut.err"); grep -q "not open, not shown" "$T/shut.err"; }
+for _ in $(seq 50); do shown && break; sleep 0.1; done   # the mounted gitfold answering
 eq "list mounted: a workspace not open isn't shown" "" "$(awk '$1 == "two"' <<<"$out")"
 check "  said, with how to see it" grep -q "1 not open, not shown: .gitfold list -a" "$T/shut.err"
 check "  the open one is" grep -q "^agent/one " <<<"$out"
@@ -133,6 +134,12 @@ eq "  --all: the same" "$A" "$("$BIN" -C "$REPO" list --all 2>/dev/null)"
 J=$("$BIN" -C "$REPO" list --json 2>/dev/null)
 check "list --json: every one, open or not" sh -c "grep -F '\"branch\":\"two\"' | grep -qF '\"open\":false'" <<<"$J"
 check "  an open one" sh -c "grep -F '\"branch\":\"agent/one\"' | grep -qF '\"open\":true'" <<<"$J"
+# Not told which are open (a gitfold mounted that doesn't answer): all shown.
+mv "$COMMON/gitfold/.control" "$T/control.aside"
+N=$("$BIN" -C "$REPO" list 2>/dev/null)
+eq "list, the mounted gitfold not answering: all shown" "$(awk '{ print $1 }' <<<"$A")" "$(awk '{ print $1 }' <<<"$N")"
+eq "  none marked" "" "$(grep 'not open' <<<"$N")"
+mv "$T/control.aside" "$COMMON/gitfold/.control"
 unmount_fs
 }
 
