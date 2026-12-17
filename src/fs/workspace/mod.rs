@@ -18,7 +18,8 @@
 //! - `nodes`: local id ↔ (parent, name) table.
 //! - `rebase`: moving the base to the branch tip.
 //! - `reads`: recording the files read in it (`gitfold overlaps`).
-//! - `times`: timestamps of files dropped from upper (only the mount uses them).
+//! - `times`: timestamps of files dropped from upper, and of directories
+//!   removed from it once empty (only the mount uses them).
 //! - `write`: mutations and copy-up.
 //!
 //! What a workspace stores, and what commands read from it without a mount

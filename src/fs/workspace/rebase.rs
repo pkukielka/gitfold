@@ -498,8 +498,9 @@ impl Workspace {
         layers.times.save()?;
         let removed = self.remove_upper(&dropped);
         self.prune_above(store, &mut layers, &dropped);
-        // The directories' stamps: lost in a crash before this, they show a
-        // lower directory's constant time.
+        // The directories' stamps, only known once they are gone: lost in a
+        // crash before this, they show the stamp saved before, else a lower
+        // directory's constant time.
         let saved = layers.times.save();
         self.changed();
         removed?;

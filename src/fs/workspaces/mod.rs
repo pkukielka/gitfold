@@ -676,7 +676,9 @@ fn watch(ws: Weak<Workspace>, store: Arc<Store>, branch: String) {
                 if ws.removing.load(Ordering::Acquire) {
                     continue;
                 }
-                match ws.sync(&store) {
+                let synced = ws.sync(&store);
+                let at_tip = synced.is_ok();
+                match synced {
                     Ok(()) => last_error.clear(),
                     Err(e) if promisor::is_quiet(&e) => {
                         log::debug!("workspace {branch}: moving the base to the branch tip: {e:#}");
@@ -689,9 +691,10 @@ fn watch(ws: Weak<Workspace>, store: Arc<Store>, branch: String) {
                         }
                     }
                 }
-                // Once a mount, after the base's first move (not held up by
-                // it), and only here: no request waits on it.
-                if !swept {
+                // Once a mount, after a sync that went through (the base is
+                // the one upper's directories are compared with), and only
+                // here: no request waits on it.
+                if at_tip && !swept {
                     swept = ws.prune_empty_dirs(&store);
                 }
             }
