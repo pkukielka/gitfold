@@ -63,9 +63,9 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// descriptor): the next is told the daemon is busy.
 const QUEUED: usize = 256;
 
-/// How many requests are being read at once at most (each on a thread of
-/// its own, for as long as its client takes to send it): the next is told
-/// the daemon is busy.
+/// How many requests are being read on threads of their own at once at
+/// most (each for as long as its client takes to send it): the next is read
+/// by the loop itself.
 const READING: usize = 64;
 
 /// The longest request read (`record-reads` names many paths; none comes
@@ -291,7 +291,7 @@ pub fn serve(
                         });
                 if let Err(e) = spawned {
                     warn!("control socket: no thread for a request: {e}");
-                    if let Some((stream, _slot)) = client.lock().take() {
+                    if let Some((stream, _)) = client.lock().take() {
                         answer(stream, None, &handle, &in_turn);
                     }
                 }
@@ -336,12 +336,21 @@ fn answer(
             reply(&mut stream, guarded(&**handle, request))
         }
         Ok(request) if request.own_thread() => {
-            let handle = handle.clone();
+            // Back here if there is no thread for it.
+            let stream = Arc::new(Mutex::new(Some(stream)));
+            let (theirs, handle) = (stream.clone(), handle.clone());
             let spawned = thread::Builder::new()
                 .name("control request".into())
-                .spawn(move || reply(&mut stream, guarded(&*handle, request)));
+                .spawn(move || {
+                    if let Some(mut stream) = theirs.lock().take() {
+                        reply(&mut stream, guarded(&*handle, request));
+                    }
+                });
             if let Err(e) = spawned {
                 warn!("control socket: no thread for a request: {e}");
+                if let Some(mut stream) = stream.lock().take() {
+                    reply(&mut stream, Err(busy()));
+                }
             }
         }
         Ok(request) => match in_turn.try_send((stream, request)) {
@@ -361,13 +370,20 @@ fn read(stream: &mut UnixStream) -> Result<Vec<u8>> {
     let (mut bytes, mut chunk) = (Vec::new(), [0; 8192]);
     loop {
         let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() || bytes.len() > MAX_REQUEST {
-            bail!("a request not sent in time, or too long");
+        if left.is_zero() {
+            bail!("the request wasn't sent within {READ_TIMEOUT:?}");
+        }
+        if bytes.len() > MAX_REQUEST {
+            // Its client, still sending, may see only a closed connection.
+            warn!("control socket: a request over {MAX_REQUEST} bytes refused");
+            bail!("the request is too long");
         }
         stream.set_read_timeout(Some(left))?;
         match stream.read(&mut chunk) {
             Ok(0) => return Ok(bytes),
             Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            // Out of time: said above.
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) => return Err(e.into()),
         }
