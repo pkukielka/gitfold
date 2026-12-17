@@ -16,7 +16,7 @@
 //! move in a workspace is kept for its agent's next turn start.
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -26,13 +26,11 @@ use std::time::{Duration, Instant};
 
 use gix::ObjectId;
 use log::{info, warn};
-use parking_lot::Mutex;
 
 use crate::fs::Workspaces;
 use crate::git;
 use crate::settings::Local;
 use crate::state::StateDir;
-use crate::state::status;
 use crate::tree::Tree;
 
 /// How often the tree is walked.
@@ -55,75 +53,15 @@ struct Seen {
     paused: String,
 }
 
-/// Why following is paused, by branch, as last worked out (`note`), for
-/// `gitfold list` to show without asking git (`Request::List`).
-#[derive(Default)]
-pub struct Paused(Mutex<HashMap<String, Kept>>);
-
-struct Kept {
-    /// What it is of (`follow::pause_state`).
-    state: String,
-    /// The note, if any; `None`: it couldn't be worked out.
-    note: Option<Option<String>>,
-}
-
-impl Paused {
-    /// A `status::paused_line` for each branch whose note is known.
-    pub fn report(&self) -> String {
-        let line = |(branch, kept): (&String, &Kept)| {
-            let note = kept.note.as_ref()?.as_deref();
-            Some(status::paused_line(branch, &kept.state, note))
-        };
-        self.0.lock().iter().filter_map(line).collect()
-    }
-}
-
-/// Works out why following is paused, into `paused`, for each branch that
-/// follows a parent and whose state (`follow::pause_state`) isn't the one
-/// its note is of: after the walk, so what the walk did (a branch moved, a
-/// conflict recorded) is seen. Git is asked only about a branch that lacks
-/// commits of its parent.
-fn note(common_dir: &Path, paused: &Paused) -> anyhow::Result<()> {
-    let local = Local::read_checked(common_dir)?;
-    if local.parents().is_empty() {
-        paused.0.lock().clear();
-        return Ok(());
-    }
-    let tree = Tree::of_config(&local);
-    let branches = tree.with_parents();
-    (paused.0.lock()).retain(|b, _| branches.contains(&b.as_str()));
-    for branch in branches {
-        let Some(parent) = tree.parent(branch).filter(|_| tree.follows(branch)) else {
-            paused.0.lock().remove(branch);
-            continue;
-        };
-        let (Ok(tip), Ok(onto)) = (git::branch_tip(branch), git::resolve(parent)) else {
-            paused.0.lock().remove(branch);
-            continue; // one of them gone: `list` notes that itself
-        };
-        let state = crate::follow::pause_state(&local, branch, tip.id, onto.id);
-        if (paused.0.lock().get(branch)).is_some_and(|kept| kept.state == state) {
-            continue;
-        }
-        // One that can't be worked out isn't told (`list` asks, and says
-        // what is wrong), nor tried again while its state is the same.
-        let note = crate::cli::tree::paused_few(common_dir, &tree, branch, tip.id, onto.id).ok();
-        let kept = Kept { state, note };
-        (paused.0.lock()).insert(branch.to_string(), kept);
-    }
-    Ok(())
-}
-
 /// Starts the thread following the branches of `common_dir`, mounted with
 /// `workspaces` open.
-pub fn spawn(common_dir: PathBuf, workspaces: Arc<Workspaces>, paused: Arc<Paused>) {
+pub fn spawn(common_dir: PathBuf, workspaces: Arc<Workspaces>) {
     let spawned = thread::Builder::new().name("follow".into()).spawn(move || {
         let mut seen = HashMap::new();
         let mut last_error = String::new();
         loop {
             thread::sleep(POLL);
-            let walked = walk(&common_dir, &workspaces, &mut seen);
-            match walked.and_then(|()| note(&common_dir, &paused)) {
+            match walk(&common_dir, &workspaces, &mut seen) {
                 Ok(()) => last_error.clear(),
                 Err(e) => {
                     let e = format!("{e:#}");
@@ -210,22 +148,45 @@ fn drain<R: Read + Send + 'static>(mut from: R) -> thread::JoinHandle<String> {
     })
 }
 
-/// `gitfold parent BRANCH --update --auto` for `branch`, in a process
-/// group of its own (the git it runs killed with it after `TIMEOUT`): what
+/// `gitfold parent BRANCH --update --auto` for `branch` (`run_self`): what
 /// it said, and whether it succeeded (a note) or not (a pause).
 fn run_update(common_dir: &Path, branch: &str) -> anyhow::Result<(String, bool)> {
+    let args = ["parent", branch, "--update", "--auto"];
+    let (out, err, ok) = run_self(common_dir, &args, "", TIMEOUT)?;
+    Ok((out + &err, ok))
+}
+
+/// This gitfold run as a child (`/proc/self/exe`, which an upgrade in
+/// place leaves) on the repository of `common_dir` with `args`, given
+/// `input`, in a process group of its own (the git it runs killed with it
+/// after `timeout`): what it wrote and said, and whether it succeeded.
+pub(super) fn run_self(
+    common_dir: &Path,
+    args: &[&str],
+    input: &str,
+    timeout: Duration,
+) -> anyhow::Result<(String, String, bool)> {
     let mut child = Command::new("/proc/self/exe")
         .arg("-C")
         .arg(common_dir)
-        .args(["parent", branch, "--update", "--auto"])
-        // What it says, not its log, is what the agent is told.
+        .args(args)
+        // What it says, not its log, is what is told on.
         .env("RUST_LOG", "off")
-        .stdin(Stdio::null())
+        .stdin(match input.is_empty() {
+            true => Stdio::null(),
+            false => Stdio::piped(),
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         // Its own process group: killed with the git it runs.
         .process_group(0)
         .spawn()?;
+    // Written by a thread of its own: a child that doesn't read it all
+    // would stop this one.
+    if let Some(mut stdin) = child.stdin.take() {
+        let input = input.to_string();
+        thread::spawn(move || _ = stdin.write_all(input.as_bytes()));
+    }
     let out = drain(child.stdout.take().expect("piped"));
     let err = drain(child.stderr.take().expect("piped"));
     let started = Instant::now();
@@ -233,7 +194,7 @@ fn run_update(common_dir: &Path, branch: &str) -> anyhow::Result<(String, bool)>
         let waited = child.try_wait();
         match waited {
             Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() <= TIMEOUT => {
+            Ok(None) if started.elapsed() <= timeout => {
                 thread::sleep(Duration::from_millis(50));
                 continue;
             }
@@ -245,13 +206,16 @@ fn run_update(common_dir: &Path, branch: &str) -> anyhow::Result<(String, bool)>
         let _ = child.wait();
         waited?;
         anyhow::bail!(
-            "gitfold parent {branch} --update --auto took longer than {}s: killed, what git did \
-             left as it is",
-            TIMEOUT.as_secs()
+            "gitfold {} took longer than {}s: killed, what git did left as it is",
+            args.join(" "),
+            timeout.as_secs()
         );
     };
-    let said = out.join().unwrap_or_default() + &err.join().unwrap_or_default();
-    Ok((said, status.success()))
+    let (out, err) = (
+        out.join().unwrap_or_default(),
+        err.join().unwrap_or_default(),
+    );
+    Ok((out, err, status.success()))
 }
 
 /// Moves the branch of `state` (at `tip`, built on `parent`): a move (the

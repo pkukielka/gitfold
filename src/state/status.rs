@@ -534,7 +534,8 @@ pub struct Told {
 /// deleted TAB ignored TAB last TAB why TAB age`, `open` and `stale` as `0`
 /// or `1`, the counts all `-` if there are none, `last` in nanoseconds since
 /// the epoch (`-` for none), `why` it can't be counted or empty, `age` in
-/// seconds. Fields may be added after these.
+/// seconds. Fields may be added after these, and lines of other kinds, told
+/// by an empty first field (`paused_line`), which this one never has.
 pub fn list_line(branch: &str, told: &Told) -> String {
     let (counts, why) = match &told.counts {
         Some(Ok([changed, deleted, ignored])) => {
@@ -619,7 +620,11 @@ pub fn parse_paused(report: &str) -> Paused {
         let ["", branch, state, paused, note, ..] = line.split('\t').collect::<Vec<_>>()[..] else {
             return None;
         };
-        let note = (paused == "1").then(|| note.to_string());
+        let note = match paused {
+            "0" => None,
+            "1" => Some(note.to_string()),
+            _ => return None,
+        };
         Some((branch.to_string(), (state.to_string(), note)))
     };
     report.lines().filter_map(line).collect()
@@ -642,7 +647,8 @@ mod counts_tests {
         };
         let report = list_line("ui", &told)
             + &paused_line("ui", "a b - None", Some("conflict on a\tb.txt"))
-            + &paused_line("api", "c d - None", None);
+            + &paused_line("api", "c d - None", None)
+            + "\tlater\tstate\t2\tanother kind\n";
         assert_eq!(parse_list(&report).keys().collect::<Vec<_>>(), ["ui"]);
         let paused = parse_paused(&report);
         let ui = (

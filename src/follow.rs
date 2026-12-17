@@ -92,15 +92,36 @@ fn push_remote(branch: &str) -> Option<String> {
     )
 }
 
+/// The branch of `branch`'s name its push remote has, as a full ref.
+fn pushed_ref(branch: &str) -> Option<String> {
+    Some(format!("refs/remotes/{}/{branch}", push_remote(branch)?))
+}
+
 /// What decides why `branch` (at `tip`) doesn't take the commits of its
-/// parent (at `onto`), in a line: both tips, the conflict recorded for it
-/// (`local`) and where its push remote has it. While it is the same, so is
-/// the answer (`cli::tree::paused`): the mounted gitfold keeps that with
-/// it, and `gitfold list` shows it without asking git again.
-pub fn pause_state(local: &Local, branch: &str, tip: ObjectId, onto: ObjectId) -> String {
-    let pushed = push_remote(branch).and_then(|r| rev(&format!("refs/remotes/{r}/{branch}")));
-    let pushed = pushed.map_or("-".to_string(), |id| id.to_string());
-    let state = format!("{tip} {onto} {pushed} {:?}", local.conflict(branch));
+/// parent (`parent`, a full ref, at `onto`), in a line: the parent and both
+/// tips, where its own commits start as recorded, the tip of its parent the
+/// conflict recorded for it is with (`local`), and its push remote's branch
+/// and where that is. While it is the same, so is the answer
+/// (`cli::tree::paused`, which must read nothing else that changes): the
+/// mounted gitfold keeps that with it, and `gitfold list` shows it without
+/// asking git again.
+pub fn pause_state(
+    local: &Local,
+    branch: &str,
+    parent: &str,
+    tip: ObjectId,
+    onto: ObjectId,
+) -> String {
+    let id = |id: Option<ObjectId>| id.map_or("-".to_string(), |id| id.to_string());
+    let pushed = pushed_ref(branch);
+    let state = format!(
+        "{parent} {tip} {onto} {} {} {} {}",
+        id(recorded_base(branch)),
+        local.conflict(branch).map_or("-".to_string(), |(at, _)| at),
+        pushed.as_deref().unwrap_or("-"),
+        id(pushed.as_deref().and_then(rev)),
+    );
+    // A line of the daemon's answer holds it (`status::paused_line`).
     state.replace(['\t', '\n'], " ")
 }
 
@@ -601,10 +622,9 @@ impl Plan {
     /// branch built on its own remote branch).
     pub fn pushed(&self, common_dir: &Path) -> Result<Option<Pushed>> {
         let branch = &self.branch;
-        let Some(remote) = push_remote(branch) else {
+        let (Some(remote), Some(theirs)) = (push_remote(branch), pushed_ref(branch)) else {
             return Ok(None);
         };
-        let theirs = format!("refs/remotes/{remote}/{branch}");
         if theirs == self.onto_ref {
             return Ok(None);
         }

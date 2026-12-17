@@ -808,7 +808,7 @@ row() { rows | grep -E "^[ └─]*$1\|"; }
 kept_note() {
     local shown
     mount_fs
-    for _ in $(seq 100); do
+    for _ in $(seq 150); do
         rm -f "$T/git.calls"
         shown=$(PATH=$T/nogit:$PATH "$BIN" -C "$REPO" list -a 2>/dev/null | sed -E 's/([^ ]) {2,}/\1|/g' | grep -E "^[ └─]*$1\|" | awk -F'|' '{ print $NF }')
         [ "$shown" = "$2" ] && [ ! -e "$T/git.calls" ] && break

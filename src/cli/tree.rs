@@ -179,11 +179,7 @@ fn show(tree: &Tree, name: &str, parent: Option<&str>) -> String {
 /// Why `name` doesn't take its parent's new commits, if it has some it
 /// can't take: a conflict recorded, or commits already pushed. In a few
 /// words (`gitfold list`), and in full.
-pub(crate) fn paused(
-    common_dir: &Path,
-    tree: &Tree,
-    name: &str,
-) -> Result<Option<(String, String)>> {
+fn paused(common_dir: &Path, tree: &Tree, name: &str) -> Result<Option<(String, String)>> {
     let Some(parent) = tree.parent(name).filter(|_| !tree.parent_gone(name)) else {
         return Ok(None);
     };
