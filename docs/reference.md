@@ -356,7 +356,7 @@ leading `.` escaped (`agent%2Ftask-17`). The worktree registration is
 `upper/` holds every file that differs from the workspace's base (the branch's
 last tip, see above), as real files; `markers` records deleted files so they
 stay deleted; `times` the timestamps of files dropped from upper (committed,
-or restored unchanged); `reads` the files read, if tracked; `base` is that commit, kept from `git gc` by the ref
+or restored unchanged) and of the directories that went with them; `reads` the files read, if tracked; `base` is that commit, kept from `git gc` by the ref
 `refs/gitfold/<id>`; `branch` the branch name; `tmp/` copies in progress;
 `agents/` the agents present in it, `told/` and `followed` what following told
 them (see [Branches built on

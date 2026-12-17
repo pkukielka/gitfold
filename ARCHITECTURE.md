@@ -128,7 +128,7 @@ Then, per request (`fs/workspace/`):
 | `src/fs/workspace/write.rs` | copy-up and mutations |
 | `src/fs/workspace/nodes.rs` | local id ↔ (parent, name) table, freed on kernel `forget` |
 | `src/fs/workspace/rebase.rs` | moving the base to the branch tip invisibly; dropping upper files identical to the base; the branch's own commit steps, for the conflict notices |
-| `src/fs/workspace/times.rs` | timestamps of files dropped from upper (committed, or restored unchanged); only the mount uses them |
+| `src/fs/workspace/times.rs` | timestamps of files dropped from upper (committed, or restored unchanged) and of directories removed from it once empty; only the mount uses them |
 | `src/fs/workspace/reads.rs` | read tracking: recording the files read in a workspace, for `gitfold overlaps` |
 | `src/fs/shared.rs` | shared workspace inodes (the default; `--no-share-inodes`): the inode ↔ file table, demotions pending a retried lookup |
 | `src/fs/views/` | `@committed/<branch>` and `@live/<branch>`: which branches a view merges (`members`), the merge by `git merge-tree` in a private repository (`merge`), workspaces as trees for `@live` (`live`, `lives`), the merged tree as files and its summary (`shown`), serving it (`serve`), and keeping it current or resting (`watch`); the conflict notices, on a workspace's new commits (`notices`) |
@@ -626,11 +626,13 @@ and keep them once dropped from upper.
 Git's untracked cache works on this: it trusts a directory's listing while its
 mtime is unchanged and older than the index. A lower directory's names change
 only by becoming an upper one (real times from then on); an invisible rebase
-changes no names. Checked against uncached runs: files and directories added
-and removed in lower and upper directories, `.gitignore` edits, commits,
-`stash -u`, `clean`, a rebase. Lower directories, dated 2020-01-01, are never
-too recent to trust ("racy"), unlike a fresh native checkout's in its first
-second.
+changes no names. An upper directory that is a lower one again (removed from
+upper once empty) keeps the times it had: with the constant time back, a
+listing cached before its names changed would be trusted again. Checked
+against uncached runs: files and directories added and removed in lower and
+upper directories, `.gitignore` edits, commits, `stash -u`, `clean`, a rebase.
+Lower directories never changed, dated 2020-01-01, are never too recent to
+trust ("racy"), unlike a fresh native checkout's in its first second.
 
 ### Names with slashes: one directory per component
 
@@ -914,6 +916,17 @@ lock and drops those a `stat` under the exclusive lock shows unchanged since
 (files changed in the last second wait for a later pass: timestamps move in
 coarse ticks, so a write right after the hash could leave the `stat` as it
 was).
+Only a file whose directories are all real ones in upper is dropped: where a
+symlink replaced one, the path leads out of upper, to a file that isn't the
+workspace's to remove.
+A dropped file's directories go from upper with it once they are empty, and
+once per mount so do the empty ones left before, or by files removed in the
+workspace since: else upper keeps a skeleton of the tree that every walk of
+it pays for (`gitfold list`'s counts). Only a directory that merges with one
+of the base's is removed, so it stays in the view, with the times it had
+(stamps, as for a dropped file) and a lower directory's size; an opaque one
+(it hides the base's entries), one the base lacks (the user made it) and one
+with a mode other than 0755 (a `chmod`, or made under another umask) stay.
 Then it points `refs/gitfold/<id>` at the base, retrying on every pass until
 that succeeds. The daemon also syncs every open workspace when it exits
 (`Workspaces::sync_all`), and `gitfold remove` catches a workspace up offline if

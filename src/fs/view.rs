@@ -119,8 +119,13 @@ impl Core {
                 attr.atime = meta.accessed().unwrap_or(attr.atime);
                 Ok(attr)
             }
-            Obj::LowerDir => {
-                Ok(self.make_attr(ino, FileType::Directory, 0o755, 0, inode::file_time()))
+            Obj::LowerDir { stamp } => {
+                let time = inode::file_time();
+                let mut attr = self.make_attr(ino, FileType::Directory, 0o755, 0, time);
+                if let Some(stamp) = stamp {
+                    (attr.atime, attr.mtime, attr.ctime) = (stamp.mtime, stamp.mtime, stamp.ctime);
+                }
+                Ok(attr)
             }
             Obj::LowerFile { file_id, stamp } => {
                 let mut attr = self.file_attr(ino, *file_id, true)?;

@@ -30,7 +30,7 @@ use crate::store::{Lower, Store};
 /// Mode of directories created in upper to hold changed files: what the
 /// directory showed as before (lower directories are 0755), independent of the
 /// daemon's umask.
-const DIR_MODE: u32 = 0o755;
+pub(super) const DIR_MODE: u32 = 0o755;
 
 /// Limits of copy-on-rename (see `Workspace::materialize`): renaming a directory
 /// with more lower content returns EXDEV.
@@ -160,7 +160,7 @@ impl Workspace {
         let file_id = match self.resolve_in(store, layers, path)? {
             Obj::Upper(_) => return Ok(false),
             Obj::LowerFile { file_id, .. } => file_id,
-            Obj::LowerDir => return self.ensure_upper_dir(path).map(|()| true),
+            Obj::LowerDir { .. } => return self.ensure_upper_dir(path).map(|()| true),
         };
         if !truncate && may_park() {
             return Err(would_block());
@@ -558,7 +558,7 @@ impl Workspace {
     }
 
     /// Whether `path` is a directory (not a symlink to one) in upper.
-    fn is_upper_dir(&self, path: &[u8]) -> bool {
+    pub(super) fn is_upper_dir(&self, path: &[u8]) -> bool {
         fs::symlink_metadata(self.upper_path(path)).is_ok_and(|m| m.is_dir())
     }
 

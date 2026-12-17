@@ -18,7 +18,8 @@
 //! - `nodes`: local id ↔ (parent, name) table.
 //! - `rebase`: moving the base to the branch tip.
 //! - `reads`: recording the files read in it (`gitfold overlaps`).
-//! - `times`: timestamps of files dropped from upper (only the mount uses them).
+//! - `times`: timestamps of files dropped from upper, and of directories
+//!   removed from it once empty (only the mount uses them).
 //! - `write`: mutations and copy-up.
 //!
 //! What a workspace stores, and what commands read from it without a mount
@@ -93,7 +94,11 @@ pub enum Held {
 /// What a path is in the merged view.
 pub enum Obj {
     Upper(Metadata),
-    LowerDir,
+    /// `stamp`: the times it showed as an upper directory, before it was
+    /// removed from upper, empty (see `rebase`).
+    LowerDir {
+        stamp: Option<Stamp>,
+    },
     /// `stamp`: the times it showed as before a rebase made it lower (see `rebase`).
     LowerFile {
         file_id: u32,
@@ -105,7 +110,7 @@ impl Obj {
     pub fn is_dir(&self) -> bool {
         match self {
             Obj::Upper(m) => m.is_dir(),
-            Obj::LowerDir => true,
+            Obj::LowerDir { .. } => true,
             Obj::LowerFile { .. } => false,
         }
     }
@@ -246,14 +251,21 @@ impl Page<'_> {
                 let path = self.ws.upper_path(&join(&self.listing.dir, name));
                 Obj::Upper(self.ws.upper_meta(&path)?)
             }
-            ListEntry::LowerDir => Obj::LowerDir,
+            ListEntry::LowerDir => Obj::LowerDir {
+                stamp: self.stamp(name),
+            },
             ListEntry::LowerFile(file_id) => Obj::LowerFile {
                 file_id: *file_id,
-                stamp: (!self.layers.times.is_empty())
-                    .then(|| self.layers.times.get(&join(&self.listing.dir, name)))
-                    .flatten(),
+                stamp: self.stamp(name),
             },
         })
+    }
+
+    /// The stamp of the lower entry `name` of the listed directory, if any.
+    fn stamp(&self, name: &[u8]) -> Option<Stamp> {
+        (!self.layers.times.is_empty())
+            .then(|| self.layers.times.get(&join(&self.listing.dir, name)))
+            .flatten()
     }
 
     /// The kernel has read the listing to the end; drop it from the cache.
@@ -421,7 +433,9 @@ impl Workspace {
             Err(e) => return Err(e.into()),
         }
         match self.visible_lower(store, layers, path) {
-            Some(Lower::Tree(_) | Lower::Gitlink) => Ok(Obj::LowerDir),
+            Some(Lower::Tree(_) | Lower::Gitlink) => Ok(Obj::LowerDir {
+                stamp: layers.times.get(path),
+            }),
             Some(Lower::File(file_id)) => Ok(Obj::LowerFile {
                 file_id,
                 stamp: layers.times.get(path),
@@ -682,7 +696,7 @@ impl Workspace {
                 Ok(Read::Upper(target.as_os_str().as_bytes().to_vec()))
             }
             Obj::LowerFile { file_id, .. } => Ok(Read::Lower(file_id)),
-            Obj::LowerDir => Err(Errno::EINVAL),
+            Obj::LowerDir { .. } => Err(Errno::EINVAL),
         }
     }
 }

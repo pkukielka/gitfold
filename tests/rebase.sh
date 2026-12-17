@@ -32,8 +32,11 @@ wait_pin() {
     return 1
 }
 # The workspace as seen through the mount: names, types, modes, sizes, content.
+# Not a directory's size: it tells whether upper holds it, which changes
+# without the view changing (made to hold a changed file, removed once empty).
 view() {
-    (cd "$W" && find . -path ./.git -prune -o -printf '%p %y %m %s\n' | sort &&
+    (cd "$W" && find . -path ./.git -prune -o -type d -printf '%p %y %m\n' -o \
+        -printf '%p %y %m %s\n' | sort &&
         find . -path ./.git -prune -o -type f -print0 | sort -z | xargs -0 md5sum) | md5sum
 }
 upper_files() { find "$STATE/upper" -type f -o -type l | wc -l; }
@@ -266,6 +269,59 @@ unmount_fs; mount_fs
 eq "stamps survive remount" "$st" "$(stat -c '%i %Y %Z %s' "$W/a.txt")"
 check "clean after second remount" clean
 check "no sync errors logged" sh -c "! grep -q 'moving the base' '$LOG'"
+
+echo "== directories left empty by dropped files leave upper"
+upper_dirs() { (cd "$STATE/upper" && find . -mindepth 1 -type d | sort | paste -sd' '); }
+# Waits until upper holds just the directories $1.
+upper_dirs_are() {
+    for _ in $(seq 100); do [ "$(upper_dirs)" = "$1" ] && return 0; sleep 0.1; done
+    return 1
+}
+um=$(umask); umask 022                    # the mode upper directories have: 755
+mkdir -p "$W/p/q/r" "$W/p/q/s" "$W/k/own" "$W/m"   # k/own: empty, the user's (not git's)
+echo 1 >"$W/p/q/r/f.txt"; echo 1 >"$W/p/q/s/g.txt"; echo 1 >"$W/k/f.txt"; echo 1 >"$W/m/f.txt"
+echo x >>"$W/many/f2.txt"
+chmod 750 "$W/m"
+G add -A; G commit -qm dirs
+check "base follows" wait_base
+check "the committed files dropped" upper_empty
+check "their directories too, but the user's and a chmod's" upper_dirs_are "./k ./k/own ./m"
+eq "shown as before" "1 1 1" "$(cat "$W/p/q/r/f.txt" "$W/k/f.txt" "$W/m/f.txt" | paste -sd' ')"
+check "the user's directory still there" test -d "$W/k/own"
+# Not the constant time of a directory never changed (2020-01-01) again: a
+# listing cached at that time, before its new names, would be trusted.
+real_time() { [ "$(stat -c %Y "$1")" -gt 1600000000 ]; }
+unmount_fs; mount_fs; ls "$W" >/dev/null   # what it shows now, not what the kernel kept
+check "a directory gone from upper keeps a real time" real_time "$W/p/q/r"
+check "and the one it was in" real_time "$W/p"
+eq "the mode kept" 750 "$(stat -c %a "$W/m")"
+check "clean" clean
+# Left by an older gitfold, or by files removed since: gone once a mount. An
+# empty directory that replaced the base's (opaque) hides its files: kept.
+chmod 755 "$W/m"; rm -r "$W/many"; mkdir "$W/many"
+unmount_fs
+mkdir -p "$STATE/upper/p/q" "$STATE/upper/m"; at=$(stat -c %y "$STATE/upper")
+mount_fs; ls "$W" >/dev/null
+check "empty directories over the base's removed" upper_dirs_are "./k ./k/own ./many"
+sleep 0.5                                  # the time is set back after each removal
+eq "with no change to show for it (upper's time)" "$at" "$(stat -c %y "$STATE/upper")"
+eq "the replaced directory still empty" "" "$(ls "$W/many")"
+check "the others as before" test -f "$W/m/f.txt" -a -f "$W/p/q/r/f.txt" -a -d "$W/k/own"
+rmdir "$W/k/own" "$W/many"; G checkout -q -- many
+check "clean" clean
+umask "$um"
+
+echo "== a directory replaced by a symlink: nothing dropped through it"
+# A file rewritten as the base has it waits to be dropped; its directory then
+# becomes a symlink to one outside, holding a file just like the base's.
+mkdir -p "$T/outside/r"; cp -p "$W/p/q/r/f.txt" "$T/outside/r/f.txt"
+echo 1 >"$W/p/q/r/f.txt"
+rm -r "$W/p/q"; ln -s "$T/outside" "$W/p/q"
+sleep 4                                    # a drop pass or two
+check "the file outside still there" test -f "$T/outside/r/f.txt"
+check "and its directory" test -d "$T/outside/r"
+rm "$W/p/q"; G checkout -q -- p
+check "clean" clean
 
 echo "== a large move: the workspace answers while identical files are dropped"
 R branch big

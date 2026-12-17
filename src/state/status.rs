@@ -283,7 +283,13 @@ impl Walk<'_> {
                 .as_ref()
                 .and_then(|t| t.find(name.as_bytes()))
                 .map(Lower::of);
-            let meta = entry.metadata()?;
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                // Gone since listed: the mount drops from upper what the
+                // base holds (a file identical to it, a directory left empty).
+                Err(e) if not_found(&e) => continue,
+                Err(e) => return Err(e.into()),
+            };
             self.saw(&meta);
             if meta.is_dir() {
                 let below = match lower {
@@ -315,7 +321,12 @@ impl Walk<'_> {
             let same = match lower {
                 Some(Lower::File(id)) => {
                     let rec = self.store.file(id).context("stored file")?;
-                    matches_stored(&entry.path(), &meta, &rec, ModeCheck::Git)?
+                    match matches_stored(&entry.path(), &meta, &rec, ModeCheck::Git) {
+                        Ok(same) => same,
+                        // Dropped while read: identical to the base's.
+                        Err(e) if not_found(&e) => true,
+                        Err(e) => return Err(e.into()),
+                    }
                 }
                 // A file where the base has a directory: its files are gone.
                 Some(dir @ (Lower::Tree(_) | Lower::Gitlink)) => {
@@ -349,9 +360,18 @@ impl Walk<'_> {
             Err(e) if not_found(&e) => None,
             Err(e) => return Err(e.into()),
         };
-        let bytes = match meta {
-            Some(meta) if meta.is_file() => Some(fs::read(&upper)?),
-            Some(_) => None,
+        // Dropped between the two (identical to the base's): the base's.
+        let read = match meta {
+            Some(meta) if meta.is_file() => match fs::read(&upper) {
+                Ok(bytes) => Some(Some(bytes)),
+                Err(e) if not_found(&e) => None,
+                Err(e) => return Err(e.into()),
+            },
+            Some(_) => Some(None),
+            None => None,
+        };
+        let bytes = match read {
+            Some(bytes) => bytes,
             None => match table.and_then(|t| t.find(b".gitignore")) {
                 Some(e)
                     if matches!(e.kind, EntryKind::Blob | EntryKind::BlobExecutable)
