@@ -278,11 +278,6 @@ impl Workspace {
             self.limit_touched();
             Ok(())
         };
-        // Once a mount (not at its unmount, which shouldn't wait on it): the
-        // directories earlier drops left empty.
-        if fetch && rebased.is_ok() && !self.swept.swap(true, Ordering::Relaxed) {
-            self.prune_empty_dirs(store);
-        }
         // Retried every call until it succeeds, whatever else failed.
         let pinned = self.pin_base();
         rebased.and(dropped).and(pinned)
@@ -517,8 +512,8 @@ impl Workspace {
             return false;
         }
         let upper = self.upper_path(dir);
-        let plain = |meta: fs::Metadata| meta.is_dir() && meta.mode() & 0o7777 == DIR_MODE;
-        // Empty or not is `rmdir`'s to tell.
+        let plain = |meta: fs::Metadata| meta.mode() & 0o7777 == DIR_MODE;
+        // A directory or not, empty or not, is `rmdir`'s to tell.
         fs::symlink_metadata(&upper).is_ok_and(plain) && fs::remove_dir(&upper).is_ok()
     }
 
@@ -531,14 +526,11 @@ impl Workspace {
     }
 
     /// Removes the upper directories above the dropped files `paths` that
-    /// are left empty (`prune_upper_dir`), each path's up to the first kept:
-    /// they were made to hold the files, and anything walking upper (`gitfold
-    /// list`'s counts) would pay for them from then on.
+    /// are left empty (`prune_upper_dir`), each path's up to the first kept.
     fn prune_above(&self, store: &Store, layers: &Layers, paths: &[Vec<u8>]) {
         let mut kept = HashSet::new();
         for path in paths {
-            let mut dirs: Vec<&[u8]> = ancestors(path).collect();
-            while let Some(dir) = dirs.pop() {
+            for dir in ancestors(path).rev() {
                 if kept.contains(dir) || !self.prune_upper_dir(store, layers, dir) {
                     kept.insert(dir);
                     break;
@@ -549,14 +541,19 @@ impl Workspace {
 
     /// Removes the empty directories upper holds over the base's
     /// (`prune_upper_dir`): those dropped files left before their directories
-    /// went with them, and those of files since removed. Upper is listed
-    /// under no lock, then the directories go in batches, each re-checked
-    /// under the exclusive one.
-    fn prune_empty_dirs(&self, store: &Store) {
+    /// went with them, and those of files removed in the workspace (they
+    /// stay until the next mount). For its sync thread, once: upper is
+    /// listed under no lock, then the directories go in batches, each
+    /// re-checked under the exclusive one; given up if the workspace is
+    /// being removed, which waits for this thread.
+    pub fn prune_empty_dirs(&self, store: &Store) {
         let mut empty = Vec::new();
         self.empty_below(store, b"", &mut empty);
         let mut pruned = 0;
         for batch in empty.chunks(DROP_BATCH) {
+            if self.removing.load(Ordering::Acquire) {
+                break;
+            }
             let layers = self.exclusive();
             let n = (batch.iter())
                 .filter(|dir| self.prune_upper_dir(store, &layers, dir))
@@ -579,6 +576,9 @@ impl Workspace {
     /// it; returns whether `dir` holds nothing else. Not into the others:
     /// what is below a directory the base lacks isn't over the base either.
     fn empty_below(&self, store: &Store, dir: &[u8], empty: &mut Vec<Vec<u8>>) -> bool {
+        if self.removing.load(Ordering::Acquire) {
+            return false;
+        }
         let Ok(entries) = fs::read_dir(self.upper_path(dir)) else {
             return false;
         };
@@ -594,17 +594,16 @@ impl Workspace {
         }
         // Not held while listing below: a request waiting to change the
         // workspace would hold up all the others meanwhile.
-        let over_base: Vec<bool> = {
+        let found = dirs.len();
+        {
             let layers = self.shared();
-            (dirs.iter())
-                .map(|dir| self.over_base_dir(store, &layers, dir))
-                .collect()
-        };
-        for (dir, over_base) in dirs.into_iter().zip(over_base) {
-            if over_base && self.empty_below(store, &dir, empty) {
-                empty.push(dir);
-            } else {
-                nothing_else = false;
+            dirs.retain(|dir| self.over_base_dir(store, &layers, dir));
+        }
+        nothing_else &= dirs.len() == found;
+        for dir in dirs {
+            match self.empty_below(store, &dir, empty) {
+                true => empty.push(dir),
+                false => nothing_else = false,
             }
         }
         nothing_else

@@ -669,11 +669,17 @@ fn watch(ws: Weak<Workspace>, store: Arc<Store>, branch: String) {
         let branch = branch.clone();
         move || {
             let mut last_error = String::new();
+            let mut swept = false;
             loop {
                 thread::sleep(SYNC_INTERVAL);
                 let Some(ws) = ws.upgrade() else { return };
                 if ws.removing.load(Ordering::Acquire) {
                     continue;
+                }
+                // Once a mount, and only here: no request waits on it.
+                if !swept {
+                    ws.prune_empty_dirs(&store);
+                    swept = true;
                 }
                 match ws.sync(&store) {
                     Ok(()) => last_error.clear(),

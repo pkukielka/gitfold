@@ -124,9 +124,6 @@ pub struct Workspace {
     /// The last rebase failed, maybe after copying files up, or none ran yet in
     /// this process (a killed one may have left unsynced copies; see `rebase`).
     rebase_failed: AtomicBool,
-    /// Upper's empty directories were removed in this process, once
-    /// (`prune_empty_dirs`).
-    swept: AtomicBool,
     /// Content of the virtual `.git` file in the workspace root.
     pub gitfile: Arc<Vec<u8>>,
     /// Everything the merged view is computed from but upper; also the lock
@@ -320,7 +317,6 @@ impl Workspace {
             state,
             pinned: Mutex::new(None),
             rebase_failed: AtomicBool::new(true),
-            swept: AtomicBool::new(false),
             gitfile: Arc::new(gitfile),
             layers: RwLock::new(layers),
             waits: Waits::default(),
