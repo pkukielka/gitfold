@@ -327,6 +327,7 @@ still counts nothing itself. It marks them `~` where they may no longer hold:
 the workspace changed after it was last counted, its base moved since, or
 that gitfold died instead of unmounting. A workspace that gitfold never
 counted shows `-`, and its `last` then knows only of commits and deletions.
+Ignore rules changed since the unmount don't show in them.
 With a mount too old to tell the counts they show `-` too. `gitfold list
 --stat` works the counts out itself, loading each workspace's base tree
 (seconds on a large repository), and adds the lines added and removed in

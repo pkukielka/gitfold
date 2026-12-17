@@ -127,7 +127,10 @@ check "  --json: the same, not stale, no path" sh -c "'$BIN' -C '$REPO' list --j
 cp "$COMMON/gitfold/two/base" "$T/two.base"; R rev-parse main >"$COMMON/gitfold/two/base"
 eq "  a base moved since: its counts marked, the others not" "0~ 0~ 0~|2 1 0" "$(of two)|$(of agent/one)"
 cp "$T/two.base" "$COMMON/gitfold/two/base"
-cp "$KEPT" "$T/kept"; rm "$KEPT"
+cp "$KEPT" "$T/kept"
+"$BIN" -C "$REPO" remove --check agent/one >/dev/null 2>&1
+eq "  a removal's check may change it: its counts dropped, the others kept" "- - -|0 0 0" "$(of agent/one)|$(of two)"
+rm "$KEPT"
 out=$("$BIN" -C "$REPO" list 2>"$T/list.err")
 eq "none left: no counts (each base's tree would be loaded), the rest shown" "- - - yes" "$(row agent/one <<<"$out")"
 check "  saying how to have them" grep -q -- "list --stat" "$T/list.err"

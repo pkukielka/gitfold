@@ -93,6 +93,9 @@ fn remove_once(common_dir: &Path, name: &str, force: bool, check: bool) -> Resul
             return remove_snapshot_registration(common_dir, rev, check, None);
         }
         let store = Store::default();
+        // Catching up may change it, and removing does: the counts the last
+        // mounted gitfold left for `list` aren't of it any more.
+        crate::state::status::forget_kept(common_dir, name);
         let caught_up = || catch_up(&store, common_dir, name);
         let ignored = check_workspace(&store, common_dir, name, force, &caught_up, false)?;
         Ok(match check {

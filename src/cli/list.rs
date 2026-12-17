@@ -646,9 +646,10 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
                     row.stale = stale;
                     told_last
                 }
-                // The gitfold mounted, or last mounted, can't count it (objects missing in a
-                // partial clone, an unreadable setting): why, said.
-                (_, Some(Err(why))) => {
+                // The gitfold mounted, or last mounted, can't count it
+                // (objects missing in a partial clone, an unreadable
+                // setting): why, said, unless that may not hold any more.
+                (_, Some(Err(why))) if mounted || !stale => {
                     notes.push(format!(
                         "not counted: {why}; `--stat` fetches what's missing"
                     ));

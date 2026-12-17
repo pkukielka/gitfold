@@ -109,7 +109,10 @@ impl Counter {
     /// own, `list` shows no counts rather than old ones as if they held.
     pub fn mounted(&self) {
         let kept = status::kept_file(&self.common_dir);
-        if let Err(e) = crate::fsutil::remove_if_exists(&kept) {
+        // For good, as it was written: not back after a power cut, beside
+        // what the workspaces changed since.
+        let removed = crate::fsutil::remove_if_exists(&kept);
+        if let Err(e) = removed.and_then(|()| crate::fsutil::sync_parent(&kept)) {
             warn!("removing {}: {e}", kept.display());
         }
     }
@@ -141,9 +144,11 @@ impl Counter {
             std::fs::write(&tmp, report)?;
             Ok(std::fs::rename(&tmp, &kept)?)
         });
-        match written {
-            Ok(()) => *left = leaving,
-            Err(e) => warn!("keeping the counts for gitfold list unmounted: {e:#}"),
+        // Whatever came of it: one that failed may be in place all the same
+        // (only its directory not synced), and no pass writes over it.
+        *left = leaving;
+        if let Err(e) = written {
+            warn!("keeping the counts for gitfold list unmounted: {e:#}");
         }
     }
 

@@ -564,6 +564,29 @@ pub fn kept_text(clean: bool, report: &str) -> String {
     format!("{left}\n{report}")
 }
 
+/// Drops what `kept_file` says of `branch`, whose workspace a command
+/// changes or removes with nothing mounted (under the repository lock): its
+/// counts are of it as it was, and one made for the branch again may have
+/// the same base.
+pub fn forget_kept(common_dir: &Path, branch: &str) {
+    let file = kept_file(common_dir);
+    let Ok(kept) = fs::read_to_string(&file) else {
+        return;
+    };
+    let of_branch = |line: &&str| line.split('\t').next() == Some(branch);
+    if !kept.lines().skip(1).any(|line| of_branch(&line)) {
+        return;
+    }
+    let rest: String = (kept.split_inclusive('\n').enumerate())
+        .filter(|(n, line)| *n == 0 || !of_branch(&line.trim_end_matches('\n')))
+        .map(|(_, line)| line)
+        .collect();
+    // Not left saying what no longer holds, if it can't be written.
+    if crate::fsutil::write_atomic(&file, rest.as_bytes()).is_err() {
+        let _ = fs::remove_file(&file);
+    }
+}
+
 /// What `kept_file` (its text `kept`) says of each workspace, by branch,
 /// for `gitfold list` with nothing mounted; none if it isn't one this
 /// gitfold reads. Counts are marked stale unless they are known to hold:
