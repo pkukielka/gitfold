@@ -277,7 +277,7 @@ upper_dirs_are() {
     for _ in $(seq 100); do [ "$(upper_dirs)" = "$1" ] && return 0; sleep 0.1; done
     return 1
 }
-umask 022                                 # the mode upper directories have: 755
+um=$(umask); umask 022                    # the mode upper directories have: 755
 mkdir -p "$W/p/q/r" "$W/p/q/s" "$W/k/own" "$W/m"   # k/own: empty, the user's (not git's)
 echo 1 >"$W/p/q/r/f.txt"; echo 1 >"$W/p/q/s/g.txt"; echo 1 >"$W/k/f.txt"; echo 1 >"$W/m/f.txt"
 echo x >>"$W/many/f2.txt"
@@ -297,11 +297,13 @@ unmount_fs
 mkdir -p "$STATE/upper/p/q" "$STATE/upper/m"; at=$(stat -c %y "$STATE/upper")
 mount_fs; ls "$W" >/dev/null
 check "empty directories over the base's removed" upper_dirs_are "./k ./k/own ./many"
+sleep 0.5                                  # the time is set back after each removal
 eq "with no change to show for it (upper's time)" "$at" "$(stat -c %y "$STATE/upper")"
 eq "the replaced directory still empty" "" "$(ls "$W/many")"
 check "the others as before" test -f "$W/m/f.txt" -a -f "$W/p/q/r/f.txt" -a -d "$W/k/own"
 rmdir "$W/k/own" "$W/many"; G checkout -q -- many
 check "clean" clean
+umask "$um"
 
 echo "== a directory replaced by a symlink: nothing dropped through it"
 # A file rewritten as the base has it waits to be dropped; its directory then

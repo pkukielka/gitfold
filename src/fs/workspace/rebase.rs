@@ -507,8 +507,8 @@ impl Workspace {
     /// over a directory the base shows there (the view keeps it, with a lower
     /// directory's times), not opaque (that one hides the base's entries) and
     /// with the mode gitfold gives (a `chmod` stays). The directory it was in
-    /// keeps its mtime: no name changed in the view (git's untracked cache,
-    /// `gitfold list`'s `last`). The caller holds `layers` exclusively:
+    /// keeps its mtime: nothing changed in the workspace (`gitfold list`'s
+    /// `last`). The caller holds `layers` exclusively:
     /// nothing is created in it meanwhile. Whether it did; the caller then
     /// calls `changed` (listings name it an upper one).
     fn prune_upper_dir(&self, store: &Store, layers: &Layers, dir: &[u8]) -> bool {
@@ -557,8 +557,12 @@ impl Workspace {
     fn prune_above(&self, store: &Store, layers: &Layers, paths: &[Vec<u8>]) {
         // In order, a directory comes before those below it.
         let dirs: BTreeSet<&[u8]> = paths.iter().flat_map(|path| ancestors(path)).collect();
+        // Those something stays in: not tried (the lock is held).
+        let mut holds = HashSet::new();
         for dir in dirs.into_iter().rev() {
-            self.prune_upper_dir(store, layers, dir);
+            if holds.contains(dir) || !self.prune_upper_dir(store, layers, dir) {
+                holds.insert(parent(dir));
+            }
         }
     }
 
@@ -571,13 +575,13 @@ impl Workspace {
     /// being removed, which waits for this thread; returns whether it was
     /// done.
     pub fn prune_empty_dirs(&self, store: &Store) -> bool {
-        let removing = || self.removing.load(Ordering::Acquire);
         let mut empty = Vec::new();
-        self.empty_below(store, b"", &mut empty);
+        if self.empty_below(store, b"", &mut empty).is_none() {
+            return false;
+        }
         let mut pruned = 0;
         for batch in empty.chunks(DROP_BATCH) {
-            // Also: the listing was cut short (`empty_below`).
-            if removing() {
+            if self.removing.load(Ordering::Acquire) {
                 return false;
             }
             let layers = self.exclusive();
@@ -595,19 +599,20 @@ impl Workspace {
                 self.state.branch
             );
         }
-        !removing()
+        true
     }
 
     /// Adds to `empty` the upper directories below `dir` that merge with the
     /// base's and hold nothing but such directories, each after those below
     /// it; returns whether `dir` holds nothing else. Not into the others:
     /// what is below a directory the base lacks isn't over the base either.
-    fn empty_below(&self, store: &Store, dir: &[u8], empty: &mut Vec<Vec<u8>>) -> bool {
+    /// `None`, with `empty` incomplete: the workspace is being removed.
+    fn empty_below(&self, store: &Store, dir: &[u8], empty: &mut Vec<Vec<u8>>) -> Option<bool> {
         if self.removing.load(Ordering::Acquire) {
-            return false;
+            return None;
         }
         let Ok(entries) = fs::read_dir(self.upper_path(dir)) else {
-            return false;
+            return Some(false);
         };
         let mut nothing_else = true;
         let mut dirs = Vec::new();
@@ -628,12 +633,12 @@ impl Workspace {
         }
         nothing_else &= dirs.len() == found;
         for dir in dirs {
-            match self.empty_below(store, &dir, empty) {
+            match self.empty_below(store, &dir, empty)? {
                 true => empty.push(dir),
                 false => nothing_else = false,
             }
         }
-        nothing_else
+        Some(nothing_else)
     }
 
     fn remove_upper(&self, paths: &[Vec<u8>]) -> io::Result<()> {
