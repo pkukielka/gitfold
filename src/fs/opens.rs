@@ -184,8 +184,17 @@ mod tests {
             .collect();
         rest.sort_unstable();
         assert_eq!(rest, ["after", "after", "after", "first"]);
+        // A name is taken off once its lookup returned, a moment after that
+        // told its result here (`y`'s thread may not have run since).
         let queue = opens.queue.as_ref().unwrap();
-        assert!(queue.state.lock().waiting.is_empty());
+        let emptied = (0..500).any(|_| {
+            let empty = queue.state.lock().waiting.is_empty();
+            if !empty {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            empty
+        });
+        assert!(emptied);
     }
 
     #[test]
