@@ -25,7 +25,7 @@ use log::warn;
 use parking_lot::Mutex;
 
 use crate::fs::Workspaces;
-use crate::state::status::{self, Counts, Told};
+use crate::state::status::{self, Told};
 use crate::state::{BASE, Stored};
 use crate::store::Store;
 
@@ -59,11 +59,15 @@ struct State {
     counting: bool,
     /// When the last pass ended.
     ended: Option<Instant>,
+    /// How many workspaces were removed (`forget`).
+    removals: u64,
 }
 
 struct Counted {
     /// Its counts, or why it can't be counted.
-    counts: Result<Counts, String>,
+    counts: Result<[usize; 3], String>,
+    /// The newest time among upper's entries.
+    newest: Option<SystemTime>,
     /// What they hold for, read before counting: a change meanwhile shows.
     key: Key,
     at: Instant,
@@ -104,24 +108,21 @@ impl Counter {
     /// more, none runs and the last ended `EVERY` ago.
     pub fn list(self: &Arc<Self>) -> anyhow::Result<String> {
         let workspaces = crate::state::list(&self.common_dir)?;
-        let keys: Vec<_> = workspaces.iter().map(|w| self.key(w)).collect();
         let mut state = self.state.lock();
         // One removed while a pass counted it may have been kept since.
         (state.counted).retain(|branch, _| workspaces.iter().any(|w| w.branch == *branch));
         let mut report = String::new();
         let mut to_count = false;
-        for (workspace, (key, open)) in workspaces.iter().zip(keys) {
+        for workspace in &workspaces {
+            // Read with `state` held: counts a pass keeps from here on are
+            // not of an older key than this one.
+            let (key, open) = self.key(workspace);
             let counted = state.counted.get(&workspace.branch);
             to_count |= !counted.is_some_and(|c| c.holds(&key));
-            let counts = counted.map(|c| match &c.counts {
-                Ok(c) => Ok([c.changed, c.deleted, c.ignored]),
-                Err(why) => Err(why.clone()),
-            });
-            let newest = counted.and_then(|c| c.counts.as_ref().ok()?.newest);
             let told = Told {
                 open: open.is_some(),
-                counts,
-                last: newest.max(open.flatten()),
+                counts: counted.map(|c| c.counts.clone()),
+                last: counted.and_then(|c| c.newest).max(open.flatten()),
                 stale: counted.is_some_and(|c| c.key != key),
                 age: counted.map_or(Duration::ZERO, |c| c.at.elapsed()),
             };
@@ -144,7 +145,9 @@ impl Counter {
     /// Forgets the counts of `branch`, removed: a workspace made for it
     /// again is another one, though its key may be the same.
     pub fn forget(&self, branch: &str) {
-        self.state.lock().counted.remove(branch);
+        let mut state = self.state.lock();
+        state.counted.remove(branch);
+        state.removals += 1;
     }
 
     /// One pass (`count`), done whatever happens in it: a panic counting one
@@ -170,18 +173,33 @@ impl Counter {
         };
         for workspace in workspaces {
             let (key, _) = self.key(&workspace);
-            let branch = &workspace.branch;
-            if (self.state.lock().counted.get(branch)).is_some_and(|c| c.holds(&key)) {
-                continue;
-            }
-            let counts =
-                status::counts(&self.store, &workspace.state).map_err(|e| format!("{e:#}"));
+            let removals = {
+                let state = self.state.lock();
+                if (state.counted.get(&workspace.branch)).is_some_and(|c| c.holds(&key)) {
+                    continue;
+                }
+                state.removals
+            };
+            // One that can't be counted: when it last changed all the same.
+            let (counts, newest) = match status::counts(&self.store, &workspace.state) {
+                Ok(c) => (Ok([c.changed, c.deleted, c.ignored]), c.newest),
+                Err(e) => (
+                    Err(format!("{e:#}")),
+                    status::newest_in(&workspace.state.upper()),
+                ),
+            };
             let counted = Counted {
                 counts,
+                newest,
                 key,
                 at: Instant::now(),
             };
-            (self.state.lock().counted).insert(workspace.branch, counted);
+            let mut state = self.state.lock();
+            // Not if one was removed meanwhile: this one perhaps, and a
+            // workspace made for the branch since is another.
+            if state.removals == removals {
+                state.counted.insert(workspace.branch, counted);
+            }
         }
     }
 }

@@ -55,6 +55,10 @@ const REFUSAL: &str = "\nrefusal: ";
 /// How long the daemon waits for a client to send its request.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How many requests wait their turn at most (each holds a connection, so a
+/// descriptor): the next is told the daemon is busy.
+const QUEUED: usize = 256;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Request {
     /// Remove workspace `name`, or snapshot `@<rev>`.
@@ -229,13 +233,21 @@ pub fn serve(
     let handle = std::sync::Arc::new(handle);
     // The other requests, answered in turn on one thread: the loop below
     // only reads and hands out, so `list` never waits behind a removal.
-    let (in_turn, queued) = std::sync::mpsc::channel::<(UnixStream, Request)>();
+    // Each waiting holds its connection open, so only so many wait.
+    let (in_turn, queued) = std::sync::mpsc::sync_channel::<(UnixStream, Request)>(QUEUED);
     let worker = handle.clone();
     thread::Builder::new()
-        .name("control requests".into())
+        .name("control queue".into())
         .spawn(move || {
             for (mut stream, request) in queued {
-                reply(&mut stream, worker(request));
+                // A panic answering one (a bug) leaves the next their answers.
+                let answer = || worker(request);
+                let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(answer));
+                let answer = answer.unwrap_or_else(|_| {
+                    warn!("control socket: answering a request panicked (see above)");
+                    Err(anyhow::anyhow!("the gitfold daemon failed (see its log)"))
+                });
+                reply(&mut stream, answer);
             }
         })?;
     thread::Builder::new()
@@ -270,9 +282,17 @@ pub fn serve(
                         }
                     }
                     Ok(request) => {
-                        // Its thread gone (a panic answering one): no answer,
-                        // as the client says.
-                        let _ = in_turn.send((stream, request));
+                        use std::sync::mpsc::TrySendError::{Disconnected, Full};
+                        match in_turn.try_send((stream, request)) {
+                            Ok(()) => {}
+                            Err(Full((mut stream, _))) => {
+                                let busy = "the gitfold daemon is busy (a removal under way?): \
+                                            try again";
+                                reply(&mut stream, Err(anyhow::anyhow!(busy)));
+                            }
+                            // No thread to answer: none given, as the client says.
+                            Err(Disconnected(_)) => {}
+                        }
                     }
                     Err(e) => reply(&mut stream, Err(e)),
                 }

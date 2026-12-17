@@ -493,6 +493,24 @@ pub fn counts(store: &Store, state: &StateDir) -> Result<Counts> {
     })
 }
 
+/// The newest modification time of the entries below `upper` (stat only, no
+/// content read): when something was last written, created or removed there.
+pub fn newest_in(upper: &Path) -> Option<SystemTime> {
+    let mut newest = fs::symlink_metadata(upper).and_then(|m| m.modified()).ok();
+    let mut dirs = vec![upper.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            newest = newest.max(meta.modified().ok());
+            // Not into a repository held there (one entry, as for git).
+            if meta.is_dir() && entry.file_name() != ".git" {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    newest
+}
+
 /// What the mounted gitfold tells `gitfold list` of a workspace
 /// (`Request::List`), at once, from what it has.
 #[derive(Clone, Debug, PartialEq)]
