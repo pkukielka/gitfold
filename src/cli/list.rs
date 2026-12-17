@@ -413,7 +413,7 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
     let mounted = mount.is_some();
     // Else from the mounted gitfold, which holds the trees.
     let told = match mounted && !count_here {
-        true => daemon_counts(&common_dir),
+        true => daemon_list(&common_dir),
         false => None,
     };
     let mut uncounted = false;
@@ -482,10 +482,13 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
             ..JsonRow::default()
         };
         if let Some(w) = workspace {
-            // Its counts and when it last changed: the mounted gitfold's,
-            // else worked out here when asked, else none (`-`) and the time
-            // from upper's entries.
+            // Its counts and when it last changed: the mounted gitfold's
+            // (never worked out here then: `list` answers at once), else
+            // worked out here when asked, else none (`-`) and the time from
+            // upper's entries.
             let told = (told.as_ref()).and_then(|t| t.get(&w.branch));
+            let stale = told.is_some_and(|t| t.stale);
+            let told = told.and_then(|t| t.counts.as_ref());
             let worked_out = match (told, count_here) {
                 (Some(_), _) | (None, false) => None,
                 (None, true) => Some(status::status(&store, &w.state)),
@@ -527,6 +530,7 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
                 }
                 (_, Some(Ok(t))) => {
                     row.counts = Some([t.changed, t.deleted, t.ignored]);
+                    row.stale = stale;
                     t.newest
                 }
                 // The mounted gitfold can't count it (objects missing in a
@@ -535,15 +539,20 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
                     notes.push(format!(
                         "not counted: {why}; `--counts` fetches what's missing"
                     ));
-                    newest_in(&w.state.upper())
+                    None
                 }
                 _ => {
                     uncounted = true;
-                    newest_in(&w.state.upper())
+                    match mounted {
+                        true => None,
+                        false => newest_in(&w.state.upper()),
+                    }
                 }
             };
             if let Some(n) = row.counts {
-                counts = n.map(|n| n.to_string());
+                // Changed since they were counted: about that many.
+                let about = if row.stale { "~" } else { "" };
+                counts = n.map(|n| format!("{n}{about}"));
             }
             let dir = TaskDir::with(&local, &common_dir, &w.branch);
             row.last = last_change(&w.state, newest, &dir);
@@ -582,7 +591,9 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
             "gitfold: change counts `-`: {}; `gitfold list --counts` works them out here",
             match (mounted, told.is_some()) {
                 (true, true) => "the mounted gitfold is still counting them (run it again shortly)",
-                (true, false) => "the mounted gitfold didn't tell them (too old, or busy)",
+                (true, false) =>
+                    "the mounted gitfold didn't tell them (it is older than this gitfold: mount \
+                     again; or busy)",
                 (false, _) => "not mounted",
             }
         );
@@ -608,6 +619,9 @@ struct JsonRow<'a> {
     base: Option<String>,
     /// Changed, deleted, ignored; none if not known (`--counts`).
     counts: Option<[usize; 3]>,
+    /// The workspace changed since the mounted gitfold counted them: it is
+    /// counting again.
+    stale: bool,
     /// Lines added and removed (`--stat`).
     lines: Option<(u32, u32)>,
     last: Option<SystemTime>,
@@ -631,7 +645,7 @@ impl JsonRow<'_> {
         let mut out = format!(
             "{{\"branch\":{},\"workspace\":{},\"path\":{},\"parent\":{},\"follows\":{},\
              \"creator\":{},\"base\":{},\"changed\":{},\"deleted\":{},\"ignored\":{},\
-             \"last\":{},\"status\":{},\"notes\":[{}]",
+             \"last\":{},\"status\":{},\"notes\":[{}],\"stale\":{}",
             json_str(self.branch),
             self.workspace,
             string(self.path.as_deref().and_then(Path::to_str)),
@@ -644,7 +658,8 @@ impl JsonRow<'_> {
             counts(2),
             number(last),
             string(self.status.as_deref()),
-            notes.join(",")
+            notes.join(","),
+            self.stale
         );
         if let Some((added, removed)) = self.lines {
             out += &format!(",\"added\":{added},\"removed\":{removed}");
@@ -660,13 +675,13 @@ impl JsonRow<'_> {
 /// How long `gitfold list` waits for the mounted gitfold's counts.
 const COUNTS_WAIT: Duration = Duration::from_secs(2);
 
-/// The change counts the mounted gitfold tells, if it does (`Request::Counts`,
-/// as it last worked them out; a workspace not counted yet left out): not if
-/// it is too old to know the request, or doesn't answer within `COUNTS_WAIT`.
-fn daemon_counts(common_dir: &Path) -> Option<HashMap<String, Result<status::Counts, String>>> {
-    let request = crate::daemon::control::Request::Counts;
+/// What the mounted gitfold tells of each workspace, if it does
+/// (`Request::List`: its counts as last worked out, if ever): not if it is
+/// too old to know the request, or doesn't answer within `COUNTS_WAIT`.
+fn daemon_list(common_dir: &Path) -> Option<HashMap<String, status::Told>> {
+    let request = crate::daemon::control::Request::List;
     match crate::daemon::control::request(common_dir, &request, Some(COUNTS_WAIT)) {
-        Ok(Some(report)) => Some(status::parse_counts(&report)),
+        Ok(Some(report)) => Some(status::parse_list(&report)),
         Ok(None) => None,
         Err(e) => {
             log::debug!("change counts from the mounted gitfold: {e:#}");

@@ -493,51 +493,88 @@ pub fn counts(store: &Store, state: &StateDir) -> Result<Counts> {
     })
 }
 
-/// The daemon's answer to `gitfold list` (`Request::Counts`), a line a
-/// workspace (branch names hold no tab or newline): `branch TAB changed TAB
-/// deleted TAB ignored TAB newest` (nanoseconds since the epoch, `-` for
-/// none), or `branch TAB ! TAB why` for one it can't count.
-pub fn report_line(branch: &str, counts: &std::result::Result<Counts, String>) -> String {
-    match counts {
-        Ok(c) => {
+/// What the mounted gitfold tells `gitfold list` of a workspace
+/// (`Request::List`), at once, from what it has.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Told {
+    /// The mount has it open (its directory was entered since mounting).
+    pub open: bool,
+    /// Its counts as last worked out, or why they can't be; `None`: not yet.
+    pub counts: Option<std::result::Result<Counts, String>>,
+    /// It changed since they were worked out: they are being worked out
+    /// again.
+    pub stale: bool,
+}
+
+/// A line of the answer to `Request::List`, a workspace's (branch names
+/// hold no tab or newline): `branch TAB open TAB stale TAB changed TAB
+/// deleted TAB ignored TAB newest TAB why`, `open` and `stale` as `0` or `1`,
+/// `newest` in nanoseconds since the epoch (`-` for none), the counts all `-`
+/// if there are none yet, `why` they can't be worked out or empty. Fields
+/// may be added after these.
+pub fn list_line(branch: &str, told: &Told) -> String {
+    let (counts, why) = match &told.counts {
+        Some(Ok(c)) => {
             let newest = c
                 .newest
                 .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
             let newest = newest.map_or("-".to_string(), |d| d.as_nanos().to_string());
-            format!(
-                "{branch}\t{}\t{}\t{}\t{newest}\n",
-                c.changed, c.deleted, c.ignored
-            )
+            let counts = format!("{}\t{}\t{}\t{newest}", c.changed, c.deleted, c.ignored);
+            (counts, String::new())
         }
-        Err(why) => format!("{branch}\t!\t{}\n", why.replace(['\t', '\n'], " ")),
-    }
+        Some(Err(why)) => ("-\t-\t-\t-".to_string(), why.replace(['\t', '\n'], " ")),
+        None => ("-\t-\t-\t-".to_string(), String::new()),
+    };
+    let (open, stale) = (told.open as u8, told.stale as u8);
+    format!("{branch}\t{open}\t{stale}\t{counts}\t{why}\n")
 }
 
-/// The counts in `report` (lines of `report_line`), by branch; lines it
-/// can't read left out.
-pub fn parse_counts(report: &str) -> HashMap<String, std::result::Result<Counts, String>> {
+/// The workspaces in `report` (lines of `list_line`), by branch; lines it
+/// can't read left out, fields it doesn't know ignored.
+pub fn parse_list(report: &str) -> HashMap<String, Told> {
     let line = |line: &str| {
         let fields: Vec<_> = line.split('\t').collect();
-        let counts = match fields[..] {
-            [_, "!", why] => Err(why.to_string()),
-            [_, changed, deleted, ignored, newest] => {
-                let newest = match newest {
+        let [
+            branch,
+            open,
+            stale,
+            changed,
+            deleted,
+            ignored,
+            newest,
+            why,
+            ..,
+        ] = fields[..]
+        else {
+            return None;
+        };
+        let flag = |f: &str| match f {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        };
+        let counts = match (changed, why) {
+            ("-", "") => None,
+            ("-", why) => Some(Err(why.to_string())),
+            _ => Some(Ok(Counts {
+                changed: changed.parse().ok()?,
+                deleted: deleted.parse().ok()?,
+                ignored: ignored.parse().ok()?,
+                newest: match newest {
                     "-" => None,
                     nanos => {
                         let nanos: u64 = nanos.parse().ok()?;
                         Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(nanos))
                     }
-                };
-                Ok(Counts {
-                    changed: changed.parse().ok()?,
-                    deleted: deleted.parse().ok()?,
-                    ignored: ignored.parse().ok()?,
-                    newest,
-                })
-            }
-            _ => return None,
+                },
+            })),
         };
-        Some((fields[0].to_string(), counts))
+        let told = Told {
+            open: flag(open)?,
+            counts,
+            stale: flag(stale)?,
+        };
+        Some((branch.to_string(), told))
     };
     report.lines().filter_map(line).collect()
 }
@@ -546,31 +583,43 @@ pub fn parse_counts(report: &str) -> HashMap<String, std::result::Result<Counts,
 mod counts_tests {
     use super::*;
 
-    /// A report reads back as written, a workspace that couldn't be counted
-    /// with why; a line it can't read is left out.
+    /// A list reads back as written: counts, none yet, why not; fields
+    /// added later are ignored, a line it can't read is left out.
     #[test]
-    fn report_round_trip() {
+    fn list_round_trip() {
         let at = SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(1_700_000_000_123);
-        let a = Counts {
-            changed: 3,
-            deleted: 1,
-            ignored: 7,
-            newest: Some(at),
+        let counted = Told {
+            open: true,
+            counts: Some(Ok(Counts {
+                changed: 3,
+                deleted: 1,
+                ignored: 7,
+                newest: Some(at),
+            })),
+            stale: true,
         };
-        let b = Counts {
-            changed: 0,
-            deleted: 0,
-            ignored: 0,
-            newest: None,
+        let not_yet = Told {
+            open: false,
+            counts: None,
+            stale: false,
         };
-        let report = report_line("feature/a", &Ok(a.clone()))
-            + &report_line("b", &Ok(b.clone()))
-            + &report_line("c", &Err("objects missing\there".to_string()))
-            + "broken line\n";
-        let counts = parse_counts(&report);
-        assert_eq!(counts.len(), 3);
-        assert_eq!(counts["feature/a"], Ok(a));
-        assert_eq!(counts["b"], Ok(b));
-        assert_eq!(counts["c"], Err("objects missing here".to_string()));
+        let cannot = Told {
+            open: false,
+            counts: Some(Err("objects missing here".to_string())),
+            stale: false,
+        };
+        let later = list_line("d", &counted).replace('\n', "\tnew field\n");
+        let report = list_line("feature/a", &counted)
+            + &list_line("b", &not_yet)
+            + &list_line("c", &cannot)
+            + &later
+            + "broken line\n"
+            + "e\t2\t0\t-\t-\t-\t-\t\n";
+        let list = parse_list(&report);
+        assert_eq!(list.len(), 4);
+        assert_eq!(list["feature/a"], counted);
+        assert_eq!(list["b"], not_yet);
+        assert_eq!(list["c"], cannot);
+        assert_eq!(list["d"], counted);
     }
 }

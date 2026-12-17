@@ -307,11 +307,13 @@ files (build output) it holds, how long ago it last changed (`last`: a file
 written, created or deleted, or a commit; a stalled agent stands out), with a
 note if its branch was deleted or its base is behind the branch tip (unmounted:
 mount once to update it; mounted, the mount catches up). The counts come from
-the mounted gitfold, which works them out in the background while `list` is
-run (at most every 3 s), keeping the base trees it loads: they may be a few
-seconds old, never more than 30 s; right after mounting, or after a while
-without `list`, they show `-` until counted again (said on stderr), which
-takes seconds the first time on a large repository. Ignored files are as the
+the mounted gitfold, which keeps them and tells them at once, so `list`
+never waits for a count. It counts again, in the background (at most every
+3 s), each workspace that changed since it was counted, when `list` asks.
+Counts of a workspace that changed more than a few seconds after they were
+worked out show as they were, with a `~` (`12~`), until then: run `list`
+again. Right after mounting they show `-` until first counted (said on
+stderr), which takes seconds on a large repository. Ignored files are as the
 mount's own
 environment (`core.excludesFile`, `$XDG_CONFIG_HOME`) has them. One it can't
 count (a partial clone missing objects) shows `-` with a note saying why.
@@ -334,7 +336,8 @@ JSON object a line instead, for tools: `branch`, `workspace` (whether it has
 one), `path` (when mounted), `parent` (a local branch's name, else the full
 ref, e.g. `refs/remotes/origin/main`) and `follows`, `creator`, `base` (the
 full id), `changed`, `deleted` and `ignored` (`null` when not counted), `last`
-(seconds since the epoch), `status` (what its agent says) and `notes`, with
+(seconds since the epoch), `status` (what its agent says), `notes` and `stale`
+(the counts are from before the workspace's last change), with
 `added` and `removed` under `--stat` and `error` for a workspace that can't be
 read; either tree can be built from `parent` or `creator` (`jq -r
 'select(.creator == "lead") | .branch'`). `gitfold changes

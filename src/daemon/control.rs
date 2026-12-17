@@ -83,16 +83,19 @@ pub enum Request {
     /// read, in the open, tracked workspaces they are in, as Claude Code's
     /// hook reports them.
     RecordReads { paths: Vec<String> },
-    /// Every workspace's change counts, for `gitfold list`, as last worked
-    /// out (`daemon::counts`): answered at once.
-    Counts,
+    /// Every workspace as `gitfold list` shows it, from what the daemon has
+    /// (`daemon::counts`): answered at once. (`counts`, asked before it, told
+    /// only counts lately worked out: an older `gitfold list` is refused, and
+    /// shows none.)
+    List,
 }
 
 impl Request {
-    /// Whether answering may take long (copying or reading a workspace's
-    /// changes): such requests are answered on threads of their own.
-    fn is_long(&self) -> bool {
-        matches!(self, Request::Fork { .. })
+    /// Whether it is answered on a thread of its own: one that may take
+    /// long (copying or reading a workspace's changes), and one that must not
+    /// wait behind another (`gitfold list`, behind a removal).
+    fn own_thread(&self) -> bool {
+        matches!(self, Request::Fork { .. } | Request::List)
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -108,7 +111,7 @@ impl Request {
             Request::TrackReads { branch } => format!("track-reads\n{branch}\n"),
             Request::Fork { from, to } => format!("fork\n{from}\n{to}\n"),
             Request::Version => "version\n".to_string(),
-            Request::Counts => "counts\n".to_string(),
+            Request::List => "list\n".to_string(),
             // NUL-separated: a path may hold a newline.
             Request::RecordReads { paths } => format!("record-reads\n{}", paths.join("\0")),
         }
@@ -142,7 +145,7 @@ impl Request {
                 to: to.to_string(),
             }),
             ["version", ""] => Ok(Request::Version),
-            ["counts", ""] => Ok(Request::Counts),
+            ["list", ""] => Ok(Request::List),
             _ => bail!(UNKNOWN),
         }
     }
@@ -164,7 +167,7 @@ fn with_path<T>(
 /// Sends `request` to the daemon of `common_dir`: `Ok(None)` if no daemon
 /// listens, else its answer, or its refusal as the error. Waits at most
 /// `timeout` for the answer, if given (requests are answered one at a time,
-/// but for long ones: see `Request::is_long`).
+/// but for those on threads of their own: see `Request::own_thread`).
 pub fn request(
     common_dir: &Path,
     request: &Request,
@@ -247,7 +250,7 @@ pub fn serve(
                 match request {
                     // On a thread of its own, so the requests that must not
                     // wait (`stop-prewarm`) don't wait behind it.
-                    Ok(request) if request.is_long() => {
+                    Ok(request) if request.own_thread() => {
                         let handle = handle.clone();
                         let spawned = thread::Builder::new()
                             .name("control request".into())
@@ -311,6 +314,7 @@ mod tests {
             Request::StopPrewarm,
             Request::ResumePrewarm,
             Request::Version,
+            Request::List,
             Request::RecordReads { paths: vec![] },
         ];
         for n in names {

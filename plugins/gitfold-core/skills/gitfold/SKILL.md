@@ -277,9 +277,9 @@ the same with each workspace's uncommitted work.
 - **Watching them:** `gitfold list` shows each workspace's changed, deleted and
   ignored file counts, and how long ago it last changed (a file or a commit):
   an agent idle for long stands out, and the tree of branches built on
-  branches. The mount works the counts out in the background (at most 30 s
-  old; `-` for a moment after mounting, or after a while without `list`: run
-  it again); unmounted they show `-` unless you add `--counts` (slow on a
+  branches. The mount keeps the counts and tells them at once (`-` for a
+  moment after mounting, a `~` after counts from before the workspace's last
+  change: run it again); unmounted they show `-` unless you add `--counts` (slow on a
   large repository). `--stat` adds line
   totals; `--by-creator` nests each subagent's workspace under the one whose
   session made it instead. `gitfold changes <BRANCH>` shows one's changed
