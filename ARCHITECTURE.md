@@ -626,7 +626,10 @@ and keep them once dropped from upper.
 Git's untracked cache works on this: it trusts a directory's listing while its
 mtime is unchanged and older than the index. A lower directory's names change
 only by becoming an upper one (real times from then on); an invisible rebase
-changes no names. Checked against uncached runs: files and directories added
+changes no names. An upper directory that is a lower one again (removed from
+upper once empty) has the constant time back, with the names the commits
+since gave it: all tracked, as upper holds nothing below it, so the listing
+git cached for that time (no untracked names) still holds. Checked against uncached runs: files and directories added
 and removed in lower and upper directories, `.gitignore` edits, commits,
 `stash -u`, `clean`, a rebase. Lower directories, dated 2020-01-01, are never
 too recent to trust ("racy"), unlike a fresh native checkout's in its first
@@ -921,7 +924,7 @@ it pays for (`gitfold list`'s counts). Only a directory that merges with one
 of the base's is removed, so it stays in the view, with a lower directory's
 size and times again (a time set on it by hand is lost); an opaque one (it
 hides the base's entries), one the base lacks (the user made it) and one with
-a changed mode stay.
+a mode other than 0755 (a `chmod`, or made under another umask) stay.
 Then it points `refs/gitfold/<id>` at the base, retrying on every pass until
 that succeeds. The daemon also syncs every open workspace when it exits
 (`Workspaces::sync_all`), and `gitfold remove` catches a workspace up offline if

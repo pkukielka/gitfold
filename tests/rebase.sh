@@ -277,8 +277,9 @@ upper_dirs_are() {
     for _ in $(seq 100); do [ "$(upper_dirs)" = "$1" ] && return 0; sleep 0.1; done
     return 1
 }
-mkdir -p "$W/p/q/r" "$W/k/own" "$W/m"     # k/own: empty, the user's (not git's)
-echo 1 >"$W/p/q/r/f.txt"; echo 1 >"$W/k/f.txt"; echo 1 >"$W/m/f.txt"
+umask 022                                 # the mode upper directories have: 755
+mkdir -p "$W/p/q/r" "$W/p/q/s" "$W/k/own" "$W/m"   # k/own: empty, the user's (not git's)
+echo 1 >"$W/p/q/r/f.txt"; echo 1 >"$W/p/q/s/g.txt"; echo 1 >"$W/k/f.txt"; echo 1 >"$W/m/f.txt"
 echo x >>"$W/many/f2.txt"
 chmod 750 "$W/m"
 G add -A; G commit -qm dirs
@@ -293,9 +294,10 @@ check "clean" clean
 # empty directory that replaced the base's (opaque) hides its files: kept.
 chmod 755 "$W/m"; rm -r "$W/many"; mkdir "$W/many"
 unmount_fs
-mkdir -p "$STATE/upper/p/q" "$STATE/upper/m"
+mkdir -p "$STATE/upper/p/q" "$STATE/upper/m"; at=$(stat -c %y "$STATE/upper")
 mount_fs; ls "$W" >/dev/null
 check "empty directories over the base's removed" upper_dirs_are "./k ./k/own ./many"
+eq "with no change to show for it (upper's time)" "$at" "$(stat -c %y "$STATE/upper")"
 eq "the replaced directory still empty" "" "$(ls "$W/many")"
 check "the others as before" test -f "$W/m/f.txt" -a -f "$W/p/q/r/f.txt" -a -d "$W/k/own"
 rmdir "$W/k/own" "$W/many"; G checkout -q -- many

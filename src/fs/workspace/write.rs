@@ -558,7 +558,7 @@ impl Workspace {
     }
 
     /// Whether `path` is a directory (not a symlink to one) in upper.
-    fn is_upper_dir(&self, path: &[u8]) -> bool {
+    pub(super) fn is_upper_dir(&self, path: &[u8]) -> bool {
         fs::symlink_metadata(self.upper_path(path)).is_ok_and(|m| m.is_dir())
     }
 

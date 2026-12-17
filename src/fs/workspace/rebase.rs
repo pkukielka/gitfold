@@ -44,7 +44,7 @@
 //! `own_commits`) is a commit step, sent on for the conflict notices
 //! (`Workspace::with_commits`, `fs::views::notices`).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt;
@@ -60,11 +60,11 @@ use super::times::{Stamp, shown_mtime};
 use super::write::DIR_MODE;
 use super::{Layers, Workspace};
 use crate::fs::views::Step;
-use crate::fsutil::not_found;
+use crate::fsutil::{not_found, set_times};
 use crate::git::{self, Commit};
 use crate::inode;
 use crate::state::markers::Kind;
-use crate::state::{ModeCheck, ancestors, join, matches_stored};
+use crate::state::{ModeCheck, ancestors, join, matches_stored, parent};
 use crate::store::{EMPTY_TREE, Lower, Store, TEntry};
 
 /// Paths remembered for `drop_unchanged` while git is busy; beyond this (a
@@ -526,16 +526,24 @@ impl Workspace {
     }
 
     /// Removes the upper directories above the dropped files `paths` that
-    /// are left empty (`prune_upper_dir`), each path's up to the first kept.
+    /// are left empty (`prune_upper_dir`), each after those below it: one
+    /// two of the files were in goes once both of theirs did. Only real
+    /// directories all the way down: below a symlink that replaced one, a
+    /// path leads out of upper.
     fn prune_above(&self, store: &Store, layers: &Layers, paths: &[Vec<u8>]) {
-        let mut kept = HashSet::new();
-        for path in paths {
-            for dir in ancestors(path).rev() {
-                if kept.contains(dir) || !self.prune_upper_dir(store, layers, dir) {
-                    kept.insert(dir);
-                    break;
-                }
+        // In order, a directory comes before those below it.
+        let dirs: BTreeSet<&[u8]> = paths.iter().flat_map(|path| ancestors(path)).collect();
+        let mut real = Vec::new();
+        let mut is_real = HashSet::new();
+        for dir in dirs {
+            let above = parent(dir);
+            if (above.is_empty() || is_real.contains(above)) && self.is_upper_dir(dir) {
+                is_real.insert(dir);
+                real.push(dir);
             }
+        }
+        for dir in real.into_iter().rev() {
+            self.prune_upper_dir(store, layers, dir);
         }
     }
 
@@ -544,20 +552,30 @@ impl Workspace {
     /// went with them, and those of files removed in the workspace (they
     /// stay until the next mount). For its sync thread, once: upper is
     /// listed under no lock, then the directories go in batches, each
-    /// re-checked under the exclusive one; given up if the workspace is
-    /// being removed, which waits for this thread.
-    pub fn prune_empty_dirs(&self, store: &Store) {
+    /// re-checked under the exclusive one. The directory each was in keeps
+    /// its mtime: nothing changed in the workspace (`gitfold list`'s `last`).
+    /// Given up if the workspace is being removed, which waits for this
+    /// thread; returns whether it was done.
+    pub fn prune_empty_dirs(&self, store: &Store) -> bool {
+        let removing = || self.removing.load(Ordering::Acquire);
         let mut empty = Vec::new();
         self.empty_below(store, b"", &mut empty);
         let mut pruned = 0;
         for batch in empty.chunks(DROP_BATCH) {
-            if self.removing.load(Ordering::Acquire) {
+            if removing() {
                 break;
             }
             let layers = self.exclusive();
-            let n = (batch.iter())
-                .filter(|dir| self.prune_upper_dir(store, &layers, dir))
-                .count();
+            let prune = |dir: &&Vec<u8>| {
+                let above = self.upper_path(parent(dir));
+                let mtime = fs::symlink_metadata(&above).and_then(|meta| meta.modified());
+                let pruned = self.prune_upper_dir(store, &layers, dir);
+                if pruned && let Ok(mtime) = mtime {
+                    let _ = set_times(&above, None, Some(mtime));
+                }
+                pruned
+            };
+            let n = batch.iter().filter(prune).count();
             if n > 0 {
                 self.changed();
             }
@@ -569,6 +587,7 @@ impl Workspace {
                 self.state.branch
             );
         }
+        !removing()
     }
 
     /// Adds to `empty` the upper directories below `dir` that merge with the

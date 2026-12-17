@@ -676,11 +676,6 @@ fn watch(ws: Weak<Workspace>, store: Arc<Store>, branch: String) {
                 if ws.removing.load(Ordering::Acquire) {
                     continue;
                 }
-                // Once a mount, and only here: no request waits on it.
-                if !swept {
-                    ws.prune_empty_dirs(&store);
-                    swept = true;
-                }
                 match ws.sync(&store) {
                     Ok(()) => last_error.clear(),
                     Err(e) if promisor::is_quiet(&e) => {
@@ -693,6 +688,11 @@ fn watch(ws: Weak<Workspace>, store: Arc<Store>, branch: String) {
                             last_error = e;
                         }
                     }
+                }
+                // Once a mount, after the base's first move (not held up by
+                // it), and only here: no request waits on it.
+                if !swept {
+                    swept = ws.prune_empty_dirs(&store);
                 }
             }
         }
