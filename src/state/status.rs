@@ -534,7 +534,8 @@ pub struct Told {
 /// deleted TAB ignored TAB last TAB why TAB age`, `open` and `stale` as `0`
 /// or `1`, the counts all `-` if there are none, `last` in nanoseconds since
 /// the epoch (`-` for none), `why` it can't be counted or empty, `age` in
-/// seconds. Fields may be added after these.
+/// seconds. Fields may be added after these, and lines of other kinds, told
+/// by an empty first field (`paused_line`), which this one never has.
 pub fn list_line(branch: &str, told: &Told) -> String {
     let (counts, why) = match &told.counts {
         Some(Ok([changed, deleted, ignored])) => {
@@ -599,9 +600,65 @@ pub fn parse_list(report: &str) -> HashMap<String, Told> {
     report.lines().filter_map(line).collect()
 }
 
+/// Why following is paused, by branch, as the mounted gitfold keeps it:
+/// the state it is of (`follow::pause_state`), and the note for `gitfold
+/// list` (`None`: not paused).
+pub type Paused = HashMap<String, (String, Option<String>)>;
+
+/// A line of the answer to `Request::List` for a branch that follows its
+/// parent, after the workspaces' (told from them by its empty first field):
+/// `TAB branch TAB state TAB paused TAB note`, `paused` as `0` or `1`.
+pub fn paused_line(branch: &str, state: &str, note: Option<&str>) -> String {
+    let (paused, note) = (note.is_some() as u8, note.unwrap_or_default());
+    let note = note.replace(['\t', '\n'], " ");
+    format!("\t{branch}\t{state}\t{paused}\t{note}\n")
+}
+
+/// The branches in `report` whose lines are `paused_line`s.
+pub fn parse_paused(report: &str) -> Paused {
+    let line = |line: &str| {
+        let ["", branch, state, paused, note, ..] = line.split('\t').collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        let note = match paused {
+            "0" => None,
+            "1" => Some(note.to_string()),
+            _ => return None,
+        };
+        Some((branch.to_string(), (state.to_string(), note)))
+    };
+    report.lines().filter_map(line).collect()
+}
+
 #[cfg(test)]
 mod counts_tests {
     use super::*;
+
+    /// The lines of branches whose following may be paused are read apart
+    /// from the workspaces', each by its own reader.
+    #[test]
+    fn paused_lines_beside_the_workspaces() {
+        let told = Told {
+            open: true,
+            counts: Some(Ok([1, 0, 0])),
+            last: None,
+            stale: false,
+            age: Duration::ZERO,
+        };
+        let report = list_line("ui", &told)
+            + &paused_line("ui", "a b - None", Some("conflict on a\tb.txt"))
+            + &paused_line("api", "c d - None", None)
+            + "\tlater\tstate\t2\tanother kind\n";
+        assert_eq!(parse_list(&report).keys().collect::<Vec<_>>(), ["ui"]);
+        let paused = parse_paused(&report);
+        let ui = (
+            "a b - None".to_string(),
+            Some("conflict on a b.txt".to_string()),
+        );
+        assert_eq!(paused.get("ui"), Some(&ui));
+        assert_eq!(paused.get("api"), Some(&("c d - None".to_string(), None)));
+        assert_eq!(paused.len(), 2);
+    }
 
     /// A list reads back as written: counts, none yet, why not; fields
     /// added later are ignored, a line it can't read is left out.

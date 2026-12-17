@@ -117,6 +117,7 @@ pub fn run(options: Options) -> Result<()> {
     let workspaces = fs.workspaces();
     let following = fs.workspaces();
     let counter = super::counts::Counter::new(common_dir.clone(), fs.store(), fs.workspaces());
+    let pauses = super::pauses::Pauses::new(common_dir.clone());
     let mounted = mountpoint.clone();
     let session = fuser::Session::new(fs, &mountpoint, &config)?;
     super::serving(&mountpoint);
@@ -140,7 +141,7 @@ pub fn run(options: Options) -> Result<()> {
             }
         },
         Request::Version => Ok(crate::VERSION.to_string()),
-        Request::List => counter.list(),
+        Request::List => Ok(counter.list()? + &pauses.report()),
         Request::ResumePrewarm => {
             prewarm::resume();
             log::info!("prewarm resumed: the unmount didn't go ahead");

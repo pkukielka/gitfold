@@ -9,6 +9,7 @@ pub mod commit_graph;
 pub mod control;
 pub mod counts;
 pub mod follow;
+pub mod pauses;
 pub mod serve;
 
 use std::fs;

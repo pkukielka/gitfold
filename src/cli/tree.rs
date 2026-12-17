@@ -179,11 +179,7 @@ fn show(tree: &Tree, name: &str, parent: Option<&str>) -> String {
 /// Why `name` doesn't take its parent's new commits, if it has some it
 /// can't take: a conflict recorded, or commits already pushed. In a few
 /// words (`gitfold list`), and in full.
-pub(crate) fn paused(
-    common_dir: &Path,
-    tree: &Tree,
-    name: &str,
-) -> Result<Option<(String, String)>> {
+fn paused(common_dir: &Path, tree: &Tree, name: &str) -> Result<Option<(String, String)>> {
     let Some(parent) = tree.parent(name).filter(|_| !tree.parent_gone(name)) else {
         return Ok(None);
     };
@@ -203,6 +199,22 @@ pub(crate) fn paused(
         let few = "following paused: pushed".to_string();
         (few, format!("following paused: {}", pushed_said(name, &p)))
     }))
+}
+
+/// Why `name` (at `tip`) doesn't take the commits of its parent (at
+/// `onto`), in a few words (`paused`), if it lacks some: what `gitfold
+/// list` notes, asked of git only then.
+pub(crate) fn paused_few(
+    common_dir: &Path,
+    tree: &Tree,
+    name: &str,
+    tip: gix::ObjectId,
+    onto: gix::ObjectId,
+) -> Result<Option<String>> {
+    if !follow::behind(common_dir, onto, tip)? {
+        return Ok(None);
+    }
+    Ok(paused(common_dir, tree, name)?.map(|(few, _)| few))
 }
 
 /// Where `name` moves: its workspace, through the mount (mounted again

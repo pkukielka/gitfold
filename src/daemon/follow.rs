@@ -16,7 +16,7 @@
 //! move in a workspace is kept for its agent's next turn start.
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -148,22 +148,48 @@ fn drain<R: Read + Send + 'static>(mut from: R) -> thread::JoinHandle<String> {
     })
 }
 
-/// `gitfold parent BRANCH --update --auto` for `branch`, in a process
-/// group of its own (the git it runs killed with it after `TIMEOUT`): what
+/// `gitfold parent BRANCH --update --auto` for `branch` (`run_self`): what
 /// it said, and whether it succeeded (a note) or not (a pause).
 fn run_update(common_dir: &Path, branch: &str) -> anyhow::Result<(String, bool)> {
+    let args = ["parent", branch, "--update", "--auto"];
+    let left = ", what git did left as it is";
+    let (out, err, ok) = run_self(common_dir, &args, "", TIMEOUT, left)?;
+    Ok((out + &err, ok))
+}
+
+/// This gitfold run as a child (`/proc/self/exe`, which an upgrade in
+/// place leaves) on the repository of `common_dir` with `args`, given
+/// `input`, in a process group of its own (the git it runs killed with it
+/// after `timeout`, which the error says, then `left`): what it wrote and
+/// said, and whether it succeeded.
+pub(super) fn run_self(
+    common_dir: &Path,
+    args: &[&str],
+    input: &str,
+    timeout: Duration,
+    left: &str,
+) -> anyhow::Result<(String, String, bool)> {
     let mut child = Command::new("/proc/self/exe")
         .arg("-C")
         .arg(common_dir)
-        .args(["parent", branch, "--update", "--auto"])
-        // What it says, not its log, is what the agent is told.
+        .args(args)
+        // What it says, not its log, is what is told on.
         .env("RUST_LOG", "off")
-        .stdin(Stdio::null())
+        .stdin(match input.is_empty() {
+            true => Stdio::null(),
+            false => Stdio::piped(),
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         // Its own process group: killed with the git it runs.
         .process_group(0)
         .spawn()?;
+    // Written by a thread of its own: a child that doesn't read it all
+    // would stop this one.
+    if let Some(mut stdin) = child.stdin.take() {
+        let input = input.to_string();
+        thread::spawn(move || _ = stdin.write_all(input.as_bytes()));
+    }
     let out = drain(child.stdout.take().expect("piped"));
     let err = drain(child.stderr.take().expect("piped"));
     let started = Instant::now();
@@ -171,7 +197,7 @@ fn run_update(common_dir: &Path, branch: &str) -> anyhow::Result<(String, bool)>
         let waited = child.try_wait();
         match waited {
             Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() <= TIMEOUT => {
+            Ok(None) if started.elapsed() <= timeout => {
                 thread::sleep(Duration::from_millis(50));
                 continue;
             }
@@ -183,13 +209,16 @@ fn run_update(common_dir: &Path, branch: &str) -> anyhow::Result<(String, bool)>
         let _ = child.wait();
         waited?;
         anyhow::bail!(
-            "gitfold parent {branch} --update --auto took longer than {}s: killed, what git did \
-             left as it is",
-            TIMEOUT.as_secs()
+            "gitfold {} took longer than {}s: killed{left}",
+            args.join(" "),
+            timeout.as_secs()
         );
     };
-    let said = out.join().unwrap_or_default() + &err.join().unwrap_or_default();
-    Ok((said, status.success()))
+    let (out, err) = (
+        out.join().unwrap_or_default(),
+        err.join().unwrap_or_default(),
+    );
+    Ok((out, err, status.success()))
 }
 
 /// Moves the branch of `state` (at `tip`, built on `parent`): a move (the

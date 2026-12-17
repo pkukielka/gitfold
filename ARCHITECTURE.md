@@ -166,6 +166,7 @@ Then, per request (`fs/workspace/`):
 | `src/daemon/counts.rs` | what `gitfold list` shows of each workspace, kept by the daemon: its change counts, counted again in the background once it changed, and when it last changed |
 | `src/daemon/serve.rs` | the daemon in the foreground: mounting with FUSE, the control requests it answers, until unmounted |
 | `src/daemon/follow.rs` | following without an agent: the tree walked every second, `parent B --update --auto` run as a child process |
+| `src/daemon/pauses.rs` | why following is paused, per branch, kept by the daemon for `gitfold list`: worked out by `gitfold list --paused-notes` run as a child process, when `list` asks |
 | `src/daemon/commit_graph.rs` | the repository's commit-graph kept current by `git commit-graph write`, in the background |
 | `src/tree.rs` | the tree of branches: each branch's parent (branch config), the root, resolving parent names, the rules a new parent must pass (no cycle) |
 | `src/follow.rs` | moving a branch onto its parent's commits (`parent --update`, `--set`, following): its own commits, the move by git (its ref, or in its workspace through the mount), crash records, pushed commits, conflicts, landings |

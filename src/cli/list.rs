@@ -7,11 +7,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 
-use super::tree::{landed_said, paused};
+use super::tree::{landed_said, paused_few};
 use super::write_path;
 use crate::follow;
 use crate::git;
@@ -376,6 +376,71 @@ fn last_change(state: &StateDir, newest: Option<SystemTime>, task: &TaskDir) -> 
         .max()
 }
 
+/// How long `gitfold list --paused-notes` asks git, well within the time
+/// the mounted gitfold gives it (`daemon::pauses`).
+const PAUSED_NOTES_FOR: Duration = Duration::from_secs(60);
+
+/// `gitfold list --paused-notes`, which the mounted gitfold runs
+/// (`daemon::pauses`): a `status::paused_line` for each branch that follows
+/// its parent, saying why following is paused, if it is. Those on stdin
+/// (what it wrote last) are written again if they are of the state the
+/// branch is in now (`follow::pause_state`); git is asked about the others
+/// that lack commits of their parent. One that can't be worked out is said
+/// on stderr and left out: `gitfold list` asks about it itself.
+fn paused_notes(common_dir: &Path) -> Result<()> {
+    let mut kept = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut kept)?;
+    let kept = status::parse_paused(&kept);
+    let local = settings::Local::read_checked(common_dir)?;
+    let tree = Tree::of_config(&local);
+    let roots = follow::roots_state(&tree.root_refs());
+    // The state of `branch` now, if it follows a parent that exists.
+    let state = |local: &settings::Local, branch: &str| {
+        let parent = tree.parent(branch).filter(|_| tree.follows(branch))?;
+        let (tip, onto) = (
+            git::branch_tip(branch).ok()?.id,
+            git::resolve(parent).ok()?.id,
+        );
+        let state = follow::pause_state(local, branch, parent, (tip, onto), &roots);
+        Some((state, tip, onto))
+    };
+    // Git is asked for so long: the rest is the next pass's, which is given
+    // what this one wrote (one killed for taking too long writes nothing).
+    let until = Instant::now() + PAUSED_NOTES_FOR;
+    for branch in tree.with_parents() {
+        // Its reader gone (the mount): no one to work them out for.
+        if crate::out::gone() {
+            break;
+        }
+        let Some((of, tip, onto)) = state(&local, branch) else {
+            continue;
+        };
+        let note = match kept.get(branch) {
+            Some((kept_of, note)) if *kept_of == of => note.clone(),
+            // On its parent's tip, or with all its commits: nothing to ask.
+            _ if !follow::behind(common_dir, onto, tip)? => None,
+            _ if Instant::now() >= until => continue,
+            _ => {
+                let note = paused_few(common_dir, &tree, branch, tip, onto);
+                // Worked out while it changed: of neither state for sure.
+                let now = state(&settings::Local::read(common_dir), branch);
+                if now.map(|(now, ..)| now) != Some(of.clone()) {
+                    continue;
+                }
+                match note {
+                    Ok(note) => note,
+                    Err(e) => {
+                        eprintln!("{branch}: {e:#}");
+                        continue;
+                    }
+                }
+            }
+        };
+        out!("{}", status::paused_line(branch, &of, note.as_deref()))?;
+    }
+    Ok(())
+}
+
 /// `gitfold list`: the repository's workspaces and their uncommitted changes,
 /// with the tree of branches (spec section 8): each branch under its parent,
 /// whether it follows it, and a note when something needs doing.
@@ -386,7 +451,11 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
         by_creator,
         json,
         all,
+        paused_notes: for_the_mount,
     } = args;
+    if for_the_mount {
+        return paused_notes(&git::init(repo)?);
+    }
     // Worked out here (each base's tree loaded) only when asked.
     let count_here = count_here || stat;
     let common_dir = git::init(repo)?;
@@ -413,11 +482,16 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
     let mount = (mount_table::mount_of(&common_dir).ok()).flatten();
     let mounted = mount.is_some();
     // What the mounted gitfold tells of each: whether it is open, and its
-    // counts, which it holds the trees for.
-    let told = match mounted {
-        true => daemon_list(&common_dir),
-        false => None,
+    // counts, which it holds the trees for; and why following is paused.
+    let (told, kept) = match mounted.then(|| daemon_list(&common_dir)).flatten() {
+        // With the roots' tips, part of the state each of its notes is of.
+        Some((told, kept)) => {
+            let roots = follow::roots_state(&tree.root_refs());
+            (Some(told), Some((kept, roots)))
+        }
+        None => (None, None),
     };
+    let kept = kept.as_ref().map(|(kept, roots)| (kept, roots.as_str()));
     // Whether a workspace is open, if known: none is with nothing mounted.
     let open = |branch: &str| match mounted {
         true => Some(told.as_ref()?.get(branch)?.open),
@@ -470,7 +544,7 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
             Some(_) => "off",
             None => "",
         };
-        let mut notes = tree_notes(&common_dir, &tree, &local, &branch);
+        let mut notes = tree_notes(&common_dir, &tree, &local, kept, &branch);
         // Shown under its creator: what it is built on, said, unless that is
         // its creator, as its place says already.
         if by_creator
@@ -719,13 +793,13 @@ const LIST_WAIT: Duration = Duration::from_secs(2);
 /// mounted gitfold counts again within seconds of being asked.
 const STALE_SHOWN: Duration = Duration::from_secs(5);
 
-/// What the mounted gitfold tells of each workspace, if it does
-/// (`Request::List`): not if it is too old to know the request, or doesn't
-/// answer within `LIST_WAIT`.
-fn daemon_list(common_dir: &Path) -> Option<HashMap<String, status::Told>> {
+/// What the mounted gitfold tells of each workspace, and of why following
+/// is paused, if it does (`Request::List`): not if it is too old to know
+/// the request, or doesn't answer within `LIST_WAIT`.
+fn daemon_list(common_dir: &Path) -> Option<(HashMap<String, status::Told>, status::Paused)> {
     let request = crate::daemon::control::Request::List;
     match crate::daemon::control::request(common_dir, &request, Some(LIST_WAIT)) {
-        Ok(Some(report)) => Some(status::parse_list(&report)),
+        Ok(Some(report)) => Some((status::parse_list(&report), status::parse_paused(&report))),
         Ok(None) => None,
         Err(e) => {
             log::debug!("asking the mounted gitfold for its list: {e:#}");
@@ -837,12 +911,14 @@ fn up<'a>(tree: &'a Tree, branch: &str) -> Option<&'a str> {
 /// What needs doing about `branch` in the tree, in a few words: its parent
 /// landed (as last checked and recorded: `follow::landed_recorded`), is
 /// gone, or following it is paused (a conflict recorded, or commits pushed:
-/// as `gitfold parent` says, asked of git only when the parent has commits
-/// it lacks).
+/// as `gitfold parent` says). The last is what the mounted gitfold keeps
+/// (`kept`), if it is of the branch's state now; else asked of git, only
+/// when the parent has commits the branch lacks.
 fn tree_notes(
     common_dir: &Path,
     tree: &Tree,
     local: &settings::Local,
+    kept: Option<(&status::Paused, &str)>,
     branch: &str,
 ) -> Vec<String> {
     let Some(parent) = tree.parent(branch) else {
@@ -858,27 +934,23 @@ fn tree_notes(
         (None, false) => {}
     }
     if !gone && tree.follows(branch) {
-        let behind = || -> Result<bool> {
-            let (from, tip) = (git::resolve(parent)?.id, git::branch_tip(branch)?.id);
-            // As `git merge-base --is-ancestor`, without a git process for
-            // every branch that follows one (nor a walk, for one with no
-            // commits of its own). Git itself in a shallow repository: it
-            // stops at the commits history was cut at, also when they are
-            // here.
-            if from == tip {
-                return Ok(false);
+        let paused = || -> Result<Option<String>> {
+            let (onto, tip) = (git::resolve(parent)?.id, git::branch_tip(branch)?.id);
+            if onto == tip {
+                return Ok(None);
             }
-            if git::with_repo(|repo| repo.is_shallow())? {
-                return Ok(!follow::is_ancestor(common_dir, from, tip)?);
+            // What the mounted gitfold keeps, if it is of this state: no
+            // git asked.
+            if let Some((kept, roots)) = kept
+                && let Some((state, few)) = kept.get(branch)
+                && *state == follow::pause_state(local, branch, parent, (tip, onto), roots)
+            {
+                return Ok(few.clone());
             }
-            Ok(git::merge_base(from, tip)? != Some(from))
+            paused_few(common_dir, tree, branch, tip, onto)
         };
-        let paused = behind().and_then(|behind| match behind {
-            true => paused(common_dir, tree, branch),
-            false => Ok(None),
-        });
-        match paused {
-            Ok(Some((few, _))) => notes.push(few),
+        match paused() {
+            Ok(Some(few)) => notes.push(few),
             Ok(None) => {}
             Err(e) => log::warn!("{branch}: whether it can take its parent's commits: {e:#}"),
         }
@@ -913,6 +985,11 @@ pub struct ListArgs {
     /// under (all show anyway with nothing mounted, and with --json).
     #[arg(short, long)]
     pub all: bool,
+    /// For the mounted gitfold, which keeps them for `list`: why following
+    /// is paused, for each branch that follows its parent, given those
+    /// kept on stdin.
+    #[arg(long, hide = true, conflicts_with_all = ["stat", "counts", "json", "by_creator", "all"])]
+    pub paused_notes: bool,
 }
 
 /// The arguments of `gitfold changes`.

@@ -100,8 +100,9 @@ pub enum Request {
     /// read, in the open, tracked workspaces they are in, as Claude Code's
     /// hook reports them.
     RecordReads { paths: Vec<String> },
-    /// What the daemon has of every workspace for `gitfold list`
-    /// (`daemon::counts`). It replaced `counts`: an older `gitfold list` is
+    /// What the daemon has for `gitfold list`: of every workspace
+    /// (`daemon::counts`), then of the branches that follow a parent
+    /// (`daemon::pauses`). It replaced `counts`: an older `gitfold list` is
     /// refused, and shows no counts.
     List,
 }
