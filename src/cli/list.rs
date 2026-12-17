@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 
@@ -376,6 +376,10 @@ fn last_change(state: &StateDir, newest: Option<SystemTime>, task: &TaskDir) -> 
         .max()
 }
 
+/// How long `gitfold list --paused-notes` asks git, well within the time
+/// the mounted gitfold gives it (`daemon::pauses`).
+const PAUSED_NOTES_FOR: Duration = Duration::from_secs(60);
+
 /// `gitfold list --paused-notes`, which the mounted gitfold runs
 /// (`daemon::pauses`): a `status::paused_line` for each branch that follows
 /// its parent, saying why following is paused, if it is. Those on stdin
@@ -389,19 +393,33 @@ fn paused_notes(common_dir: &Path) -> Result<()> {
     let kept = status::parse_paused(&kept);
     let local = settings::Local::read_checked(common_dir)?;
     let tree = Tree::of_config(&local);
+    let roots = follow::roots_state(&tree.root_refs());
     // The state of `branch` now, if it follows a parent that exists.
     let state = |local: &settings::Local, branch: &str| {
         let parent = tree.parent(branch).filter(|_| tree.follows(branch))?;
-        let (tip, onto) = (git::branch_tip(branch).ok()?, git::resolve(parent).ok()?);
-        let state = follow::pause_state(local, branch, parent, tip.id, onto.id);
-        Some((state, tip.id, onto.id))
+        let (tip, onto) = (
+            git::branch_tip(branch).ok()?.id,
+            git::resolve(parent).ok()?.id,
+        );
+        let state = follow::pause_state(local, branch, parent, (tip, onto), &roots);
+        Some((state, tip, onto))
     };
+    // Git is asked for so long: the rest is the next pass's, which is given
+    // what this one wrote (one killed for taking too long writes nothing).
+    let until = Instant::now() + PAUSED_NOTES_FOR;
     for branch in tree.with_parents() {
+        // Its reader gone (the mount): no one to work them out for.
+        if crate::out::gone() {
+            break;
+        }
         let Some((of, tip, onto)) = state(&local, branch) else {
             continue;
         };
         let note = match kept.get(branch) {
             Some((kept_of, note)) if *kept_of == of => note.clone(),
+            // On its parent's tip, or with all its commits: nothing to ask.
+            _ if !follow::behind(common_dir, onto, tip)? => None,
+            _ if Instant::now() >= until => continue,
             _ => {
                 let note = paused_few(common_dir, &tree, branch, tip, onto);
                 // Worked out while it changed: of neither state for sure.
@@ -466,9 +484,14 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
     // What the mounted gitfold tells of each: whether it is open, and its
     // counts, which it holds the trees for; and why following is paused.
     let (told, kept) = match mounted.then(|| daemon_list(&common_dir)).flatten() {
-        Some((told, kept)) => (Some(told), Some(kept)),
+        // With the roots' tips, part of the state each of its notes is of.
+        Some((told, kept)) => {
+            let roots = follow::roots_state(&tree.root_refs());
+            (Some(told), Some((kept, roots)))
+        }
         None => (None, None),
     };
+    let kept = kept.as_ref().map(|(kept, roots)| (kept, roots.as_str()));
     // Whether a workspace is open, if known: none is with nothing mounted.
     let open = |branch: &str| match mounted {
         true => Some(told.as_ref()?.get(branch)?.open),
@@ -521,7 +544,7 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
             Some(_) => "off",
             None => "",
         };
-        let mut notes = tree_notes(&common_dir, &tree, &local, kept.as_ref(), &branch);
+        let mut notes = tree_notes(&common_dir, &tree, &local, kept, &branch);
         // Shown under its creator: what it is built on, said, unless that is
         // its creator, as its place says already.
         if by_creator
@@ -895,7 +918,7 @@ fn tree_notes(
     common_dir: &Path,
     tree: &Tree,
     local: &settings::Local,
-    kept: Option<&status::Paused>,
+    kept: Option<(&status::Paused, &str)>,
     branch: &str,
 ) -> Vec<String> {
     let Some(parent) = tree.parent(branch) else {
@@ -918,8 +941,9 @@ fn tree_notes(
             }
             // What the mounted gitfold keeps, if it is of this state: no
             // git asked.
-            if let Some((state, few)) = kept.and_then(|kept| kept.get(branch))
-                && *state == follow::pause_state(local, branch, parent, tip, onto)
+            if let Some((kept, roots)) = kept
+                && let Some((state, few)) = kept.get(branch)
+                && *state == follow::pause_state(local, branch, parent, (tip, onto), roots)
             {
                 return Ok(few.clone());
             }

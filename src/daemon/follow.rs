@@ -152,19 +152,22 @@ fn drain<R: Read + Send + 'static>(mut from: R) -> thread::JoinHandle<String> {
 /// it said, and whether it succeeded (a note) or not (a pause).
 fn run_update(common_dir: &Path, branch: &str) -> anyhow::Result<(String, bool)> {
     let args = ["parent", branch, "--update", "--auto"];
-    let (out, err, ok) = run_self(common_dir, &args, "", TIMEOUT)?;
+    let left = ", what git did left as it is";
+    let (out, err, ok) = run_self(common_dir, &args, "", TIMEOUT, left)?;
     Ok((out + &err, ok))
 }
 
 /// This gitfold run as a child (`/proc/self/exe`, which an upgrade in
 /// place leaves) on the repository of `common_dir` with `args`, given
 /// `input`, in a process group of its own (the git it runs killed with it
-/// after `timeout`): what it wrote and said, and whether it succeeded.
+/// after `timeout`, which the error says, then `left`): what it wrote and
+/// said, and whether it succeeded.
 pub(super) fn run_self(
     common_dir: &Path,
     args: &[&str],
     input: &str,
     timeout: Duration,
+    left: &str,
 ) -> anyhow::Result<(String, String, bool)> {
     let mut child = Command::new("/proc/self/exe")
         .arg("-C")
@@ -206,7 +209,7 @@ pub(super) fn run_self(
         let _ = child.wait();
         waited?;
         anyhow::bail!(
-            "gitfold {} took longer than {}s: killed, what git did left as it is",
+            "gitfold {} took longer than {}s: killed{left}",
             args.join(" "),
             timeout.as_secs()
         );

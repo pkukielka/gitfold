@@ -76,7 +76,12 @@ impl Pauses {
     /// One pass: the notes of the branches that follow a parent now.
     fn pass(&self) {
         let before = self.state.lock().report.clone();
-        let (report, said) = match self.notes(&before) {
+        // Done whatever happens in it (a panic is a bug, or no thread to be
+        // had): the next pass tries again.
+        let notes = || self.notes(&before);
+        let notes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(notes));
+        let notes = notes.unwrap_or_else(|_| Err(anyhow::anyhow!("a pass failed (see above)")));
+        let (report, said) = match notes {
             Ok((report, said)) => (Some(report), said),
             Err(e) => (None, format!("{e:#}")),
         };
@@ -99,7 +104,7 @@ impl Pauses {
             return Ok(Default::default());
         }
         let args = ["list", "--paused-notes"];
-        let (out, err, ok) = run_self(&self.common_dir, &args, before, TIMEOUT)?;
+        let (out, err, ok) = run_self(&self.common_dir, &args, before, TIMEOUT, "")?;
         anyhow::ensure!(ok, "gitfold list --paused-notes failed: {}", err.trim_end());
         Ok((out, err))
     }

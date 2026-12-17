@@ -97,25 +97,36 @@ fn pushed_ref(branch: &str) -> Option<String> {
     Some(format!("refs/remotes/{}/{branch}", push_remote(branch)?))
 }
 
+/// The tips of the tree's `roots` (`Tree::root_refs`), for `pause_state`.
+pub fn roots_state(roots: &[String]) -> String {
+    let tips = roots.iter().filter_map(|root| rev(root));
+    tips.map(|id| id.to_string()).collect::<Vec<_>>().join(",")
+}
+
 /// What decides why `branch` (at `tip`) doesn't take the commits of its
 /// parent (`parent`, a full ref, at `onto`), in a line: the parent and both
 /// tips, where its own commits start as recorded, the tip of its parent the
-/// conflict recorded for it is with (`local`), and its push remote's branch
-/// and where that is. While it is the same, so is the answer
-/// (`cli::tree::paused`, which must read nothing else that changes): the
-/// mounted gitfold keeps that with it, and `gitfold list` shows it without
-/// asking git again.
+/// conflict recorded for it is with (`local`), its push remote's branch and
+/// where that is, and the roots' tips (`roots_state`). While it is the
+/// same, so is the answer (`cli::tree::paused`): the mounted gitfold keeps
+/// that with it, and `gitfold list` shows it without asking git again.
+///
+/// It starts with a number, to change with what `paused` answers or reads:
+/// a note of another gitfold's making (a mount left up over an upgrade) is
+/// then of no state this one knows. Not in it: the parent's reflog, which
+/// tells where the own commits of a branch with none recorded start
+/// (`own_base`), and where a shallow repository's history is cut.
 pub fn pause_state(
     local: &Local,
     branch: &str,
     parent: &str,
-    tip: ObjectId,
-    onto: ObjectId,
+    (tip, onto): (ObjectId, ObjectId),
+    roots: &str,
 ) -> String {
     let id = |id: Option<ObjectId>| id.map_or("-".to_string(), |id| id.to_string());
     let pushed = pushed_ref(branch);
     let state = format!(
-        "{parent} {tip} {onto} {} {} {} {}",
+        "1 {parent} {tip} {onto} {} {} {} {} {roots}",
         id(recorded_base(branch)),
         local.conflict(branch).map_or("-".to_string(), |(at, _)| at),
         pushed.as_deref().unwrap_or("-"),
