@@ -39,10 +39,10 @@ const EVERY: Duration = Duration::from_secs(3);
 /// may be different by now.
 const AGAIN: Duration = Duration::from_secs(30);
 
-/// What a workspace's counts hold for: its count of writes (`None`: not
-/// open), and its stored base as written (a removal's check moves the base of
-/// one not open).
-type Key = (Option<u64>, Vec<u8>);
+/// What a workspace's counts hold for: its count of writes (0 if not open:
+/// one only entered since hasn't changed), and its stored base as written (a
+/// removal's check moves the base of one not open).
+type Key = (u64, Vec<u8>);
 
 pub struct Counter {
     common_dir: PathBuf,
@@ -90,13 +90,13 @@ impl Counter {
         })
     }
 
-    /// What the counts of `workspace` hold for now, and when a request last
-    /// changed it, if it is open and one did.
-    fn key(&self, workspace: &Stored) -> (Key, Option<SystemTime>) {
+    /// What the counts of `workspace` hold for now, and if it is open, when
+    /// a request last changed it, if one did.
+    fn key(&self, workspace: &Stored) -> (Key, Option<Option<SystemTime>>) {
         let open = self.workspaces.get_open(&workspace.branch);
         let base = std::fs::read(workspace.state.dir.join(BASE)).unwrap_or_default();
-        let key = (open.as_ref().map(|ws| ws.writes()), base);
-        (key, open.and_then(|ws| ws.last_write()))
+        let key = (open.as_ref().map_or(0, |ws| ws.writes()), base);
+        (key, open.map(|ws| ws.last_write()))
     }
 
     /// Every stored workspace as `list` shows it (`status::list_line`s), at
@@ -110,7 +110,7 @@ impl Counter {
         (state.counted).retain(|branch, _| workspaces.iter().any(|w| w.branch == *branch));
         let mut report = String::new();
         let mut to_count = false;
-        for (workspace, (key, last_write)) in workspaces.iter().zip(keys) {
+        for (workspace, (key, open)) in workspaces.iter().zip(keys) {
             let counted = state.counted.get(&workspace.branch);
             to_count |= !counted.is_some_and(|c| c.holds(&key));
             let counts = counted.map(|c| match &c.counts {
@@ -119,9 +119,9 @@ impl Counter {
             });
             let newest = counted.and_then(|c| c.counts.as_ref().ok()?.newest);
             let told = Told {
-                open: key.0.is_some(),
+                open: open.is_some(),
                 counts,
-                last: newest.max(last_write),
+                last: newest.max(open.flatten()),
                 stale: counted.is_some_and(|c| c.key != key),
                 age: counted.map_or(Duration::ZERO, |c| c.at.elapsed()),
             };

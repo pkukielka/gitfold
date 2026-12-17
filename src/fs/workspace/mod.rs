@@ -671,6 +671,13 @@ impl Workspace {
         self.listings.lock().clear();
     }
 
+    /// A change `touch` announced was made, or failed part way: counted
+    /// again, so that counts worked out in between (`daemon::counts`) don't
+    /// pass for current.
+    fn written(&self) {
+        self.writes.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn touch(&self, path: &[u8]) {
         self.writes.fetch_add(1, Ordering::Relaxed);
         self.wrote();

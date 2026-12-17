@@ -232,7 +232,9 @@ impl Workspace {
                 file?
             }
         };
-        file.write_all_at(data, offset)?;
+        let written = file.write_all_at(data, offset);
+        self.written();
+        written?;
         Ok(data.len() as u32)
     }
 
@@ -276,24 +278,30 @@ impl Workspace {
             self.changed();
         }
         let target = self.upper_path(&path);
-        let is_link = fs::symlink_metadata(&target)?.file_type().is_symlink();
-        if let Some(size) = size {
-            if is_link {
-                return Err(Errno::EINVAL);
+        let set = || -> Result<(), Errno> {
+            let is_link = fs::symlink_metadata(&target)?.file_type().is_symlink();
+            if let Some(size) = size {
+                if is_link {
+                    return Err(Errno::EINVAL);
+                }
+                self.open_upper(&target, true)?.set_len(size)?;
             }
-            self.open_upper(&target, true)?.set_len(size)?;
-        }
-        // Never follow a symlink: its target may be anywhere on the host. Linux
-        // symlinks have no mode of their own, so chmod on one is a no-op.
-        if let Some(mode) = mode
-            && !is_link
-        {
-            let _modes = self.modes.write(); // see `open_upper`
-            fs::set_permissions(&target, fs::Permissions::from_mode(mode & 0o7777))?;
-        }
-        if atime.is_some() || mtime.is_some() {
-            fsutil::set_times(&target, atime, mtime)?;
-        }
+            // Never follow a symlink: its target may be anywhere on the host. Linux
+            // symlinks have no mode of their own, so chmod on one is a no-op.
+            if let Some(mode) = mode
+                && !is_link
+            {
+                let _modes = self.modes.write(); // see `open_upper`
+                fs::set_permissions(&target, fs::Permissions::from_mode(mode & 0o7777))?;
+            }
+            if atime.is_some() || mtime.is_some() {
+                fsutil::set_times(&target, atime, mtime)?;
+            }
+            Ok(())
+        };
+        let set = set();
+        self.written();
+        set?;
         self.resolve_in(store, &layers, &path)
     }
 
@@ -659,6 +667,7 @@ impl Workspace {
             layers.markers.set(Kind::Opaque, &dst, true)?;
         }
         self.changed();
+        self.wrote();
         self.nodes
             .lock()
             .reparent(parent, name, new_parent, new_name);

@@ -540,12 +540,12 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
                     notes.push(format!(
                         "not counted: {why}; `--counts` fetches what's missing"
                     ));
-                    None
+                    told_last
                 }
                 _ => {
                     uncounted = true;
                     match mounted {
-                        true => None,
+                        true => told_last,
                         false => newest_in(&w.state.upper()),
                     }
                 }

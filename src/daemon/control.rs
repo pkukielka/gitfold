@@ -219,14 +219,25 @@ pub fn bind(common_dir: &Path) -> Result<UnixListener> {
     listener.context("creating the control socket")
 }
 
-/// Answers requests on `listener` on a thread of its own, one at a time, with
-/// `handle`.
+/// Answers requests on `listener` with `handle`: one at a time, but for
+/// those answered on threads of their own (`Request::own_thread`).
 pub fn serve(
     listener: UnixListener,
     handle: impl Fn(Request) -> Result<String> + Send + Sync + 'static,
 ) -> Result<()> {
     let uid = unsafe { libc::getuid() };
     let handle = std::sync::Arc::new(handle);
+    // The other requests, answered in turn on one thread: the loop below
+    // only reads and hands out, so `list` never waits behind a removal.
+    let (in_turn, queued) = std::sync::mpsc::channel::<(UnixStream, Request)>();
+    let worker = handle.clone();
+    thread::Builder::new()
+        .name("control requests".into())
+        .spawn(move || {
+            for (mut stream, request) in queued {
+                reply(&mut stream, worker(request));
+            }
+        })?;
     thread::Builder::new()
         .name("control".into())
         .spawn(move || {
@@ -258,7 +269,11 @@ pub fn serve(
                             warn!("control socket: no thread for a request: {e}");
                         }
                     }
-                    Ok(request) => reply(&mut stream, handle(request)),
+                    Ok(request) => {
+                        // Its thread gone (a panic answering one): no answer,
+                        // as the client says.
+                        let _ = in_turn.send((stream, request));
+                    }
                     Err(e) => reply(&mut stream, Err(e)),
                 }
             }
