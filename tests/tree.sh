@@ -112,6 +112,9 @@ R branch api; R branch develop
 R update-ref refs/remotes/origin/develop develop; R symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/develop
 check "R2: origin/HEAD -> origin/develop: develop is the root" says 2 "develop is the root of the tree" parent develop --set api
 check "R2: and local main is an ordinary branch (checked out here: not moved, exit 5)" says 5 "main is checked out in" parent main --set api
+# As `git symbolic-ref` follows it: through another symbolic ref.
+R symbolic-ref refs/remotes/origin/alias refs/remotes/origin/develop; R symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/alias
+check "R2: origin/HEAD -> a symbolic ref -> origin/develop: develop still" says 2 "develop is the root of the tree" parent develop --set api
 }
 
 parent_names() {
@@ -815,7 +818,16 @@ mount_fs; ls "$MNT/ws" "$MNT/lone" >/dev/null; echo new >"$MNT/ws/n.txt"
 for _ in $(seq 100); do row ws | grep -q '^└─ ws|1|' && break; sleep 0.1; done
 eq "  a workspace: its columns as before, in the tree" "└─ ws 1 0 0 on" "$(row ws | awk -F'|' '{ print $1, $2, $3, $4, $7 }')"
 eq "  a workspace without a parent: no following" "lone 0 none" "$(row lone | awk -F'|' '{ print $1, $2, ($7 == "" ? "none" : $7) }')"
-rm "$MNT/ws/n.txt"; unmount_fs
+rm "$MNT/ws/n.txt"
+# Mounted, list runs no git: not for the root, nor for a branch that follows
+# its parent and sits on it (own commits on top).
+echo own >"$MNT/ws/w.txt"; git -C "$MNT/ws" add w.txt; git -C "$MNT/ws" -c user.name=t -c user.email=t@t commit -qm own
+mkdir "$T/nogit"; printf '#!/bin/sh\necho "$@" >>"%s"\nexit 1\n' "$T/git.calls" >"$T/nogit/git"; chmod +x "$T/nogit/git"
+eq "list mounted: the same with no git to run" "$(rows | cut -d'|' -f1,7,8)" "$(PATH=$T/nogit:$PATH rows | cut -d'|' -f1,7,8)"
+eq "  and none was run" "" "$(cat "$T/git.calls" 2>/dev/null)"
+eq "  the tree in it" "└─ ws on" "$(PATH=$T/nogit:$PATH row ws | awk -F'|' '{ print $1, $7 }')"
+unmount_fs
+eq "  nor unmounted" "└─ ws on|" "$(PATH=$T/nogit:$PATH row ws | awk -F'|' '{ print $1, $7 }')|$(cat "$T/git.calls" 2>/dev/null)"
 on api a.txt new; on ui a.txt mine
 "$BIN" -C "$REPO" parent ui --update --auto >/dev/null 2>&1
 eq "a conflict: noted" "(conflict on a.txt)" "$(row ui | awk -F'|' '{ print $NF }')"

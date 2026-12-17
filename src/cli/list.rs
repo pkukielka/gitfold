@@ -860,7 +860,18 @@ fn tree_notes(
     if !gone && tree.follows(branch) {
         let behind = || -> Result<bool> {
             let (from, tip) = (git::resolve(parent)?.id, git::branch_tip(branch)?.id);
-            Ok(!follow::is_ancestor(common_dir, from, tip)?)
+            // As `git merge-base --is-ancestor`, without a git process for
+            // every branch that follows one (nor a walk, for one with no
+            // commits of its own). Git itself in a shallow repository: it
+            // stops at the commits history was cut at, also when they are
+            // here.
+            if from == tip {
+                return Ok(false);
+            }
+            if git::with_repo(|repo| repo.is_shallow())? {
+                return Ok(!follow::is_ancestor(common_dir, from, tip)?);
+            }
+            Ok(git::merge_base(from, tip)? != Some(from))
         };
         let paused = behind().and_then(|behind| match behind {
             true => paused(common_dir, tree, branch),

@@ -73,8 +73,8 @@ fn count(common_dir: &Path, args: &[&str]) -> Result<usize> {
 
 /// What `git merge-base` says for `args`, if it finds one (exit 1: none;
 /// any other failure is an error). Git itself, for `--fork-point` and
-/// several commits (`fs::views` has a gix one for two, in the daemon, which
-/// avoids git processes).
+/// several commits (`git::merge_base` is a gix one for two, which avoids
+/// git processes).
 fn merge_base(common_dir: &Path, args: &[&str]) -> Result<Option<ObjectId>> {
     let out = cmd::command(common_dir)
         .arg("merge-base")

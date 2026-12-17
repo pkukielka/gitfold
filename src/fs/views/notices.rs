@@ -146,7 +146,7 @@ struct Pair<'a> {
 fn check(views: &Views, step: &Step) -> Result<()> {
     let common_dir = &views.common_dir;
     let local = Local::read_checked(common_dir)?;
-    let tree = Tree::of_config(common_dir, &local);
+    let tree = Tree::of_config(&local);
     let committer = step.branch.as_str();
     let workspaces: HashSet<String> = (state::list(common_dir)?.into_iter())
         .filter(|s| s.state.opened())

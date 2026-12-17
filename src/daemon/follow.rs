@@ -85,7 +85,7 @@ fn walk(
     seen: &mut HashMap<String, Seen>,
 ) -> anyhow::Result<()> {
     let local = Local::read_checked(common_dir)?;
-    // Nothing built on anything: no tree to read (it asks git for the root).
+    // Nothing built on anything: no tree to read.
     if local.parents().is_empty() {
         seen.clear();
         return Ok(());

@@ -116,9 +116,7 @@ impl Bases {
         }
         let base = match self.before.remove(&(a, b)) {
             Some(base) => base,
-            None => git::with_repo(|repo| -> Result<Option<ObjectId>> {
-                Ok(repo.merge_base(a, b)?.map(|id| id.detach()))
-            })?,
+            None => git::merge_base(a, b)?,
         };
         self.now.insert((a, b), base);
         Ok(base)
