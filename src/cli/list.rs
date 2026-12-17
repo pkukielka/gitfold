@@ -423,24 +423,19 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
         true => Some(told.as_ref()?.get(branch)?.open),
         false => Some(false),
     };
+    // Not open while others may be: what the table leaves out, or marks.
+    let not_open = |branch: &str| mounted && open(branch) == Some(false);
     // The table: the open workspaces and what they sit under, unless all
     // are asked for, or nothing is mounted (all show then).
-    let stored = |rows: &[(usize, String, Option<state::Stored>)]| {
-        rows.iter().filter(|(_, _, w)| w.is_some()).count()
+    let (rows, hidden) = match all || json || !mounted {
+        true => (rows, 0),
+        false => open_rows(rows, |branch| !not_open(branch)),
     };
-    let all_stored = stored(&rows);
-    let rows = match all || json || !mounted {
-        true => rows,
-        false => open_rows(rows, |branch| open(branch) != Some(false)),
-    };
-    let hidden = all_stored - stored(&rows);
-    if rows.is_empty() {
-        outln!("no open workspaces")?;
-    }
     if hidden > 0 {
         eprintln!("gitfold: {hidden} not open, not shown: `gitfold list -a` shows all");
     }
     if rows.is_empty() {
+        outln!("no open workspaces")?;
         return Ok(());
     }
     let mut uncounted = false;
@@ -509,25 +504,23 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
             ..JsonRow::default()
         };
         if let Some(w) = workspace {
-            // Its counts and when it last changed: the mounted gitfold's
-            // (never worked out here then: `list` answers at once), else
-            // worked out here when asked, else none (`-`) and the time from
-            // upper's entries.
+            // Its counts and when it last changed: worked out here when
+            // asked, else the mounted gitfold's (`list` answers at once
+            // then), else none (`-`) and the time from upper's entries.
             let told = (told.as_ref()).and_then(|t| t.get(&w.branch));
             let (stale, since, told_last) =
                 told.map_or((false, Duration::ZERO, None), |t| (t.stale, t.age, t.last));
-            // Not open (while others may be): said first.
+            let worked_out = count_here.then(|| status::status(&store, &w.state));
+            let told = match count_here {
+                true => None,
+                false => told.and_then(|t| t.counts.as_ref()),
+            };
+            // Said first, before what its base's note says.
             row.open = open(&w.branch);
-            if mounted && row.open == Some(false) {
+            let not_open = not_open(&w.branch);
+            if not_open {
                 notes.insert(0, "not open".to_string());
             }
-            // Worked out here when asked, whatever it tells.
-            let told = told.and_then(|t| t.counts.as_ref());
-            let told = told.filter(|_| !count_here);
-            let worked_out = match (told, count_here) {
-                (Some(_), _) | (None, false) => None,
-                (None, true) => Some(status::status(&store, &w.state)),
-            };
             let base_id = match &worked_out {
                 Some(Ok(s)) => Ok(s.base),
                 Some(Err(e)) => Err(anyhow::anyhow!("{e:#}")),
@@ -603,7 +596,7 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
             base = base_id.to_hex_with_len(12).to_string();
             let note = base_note(&w.branch, &base_id, mounted);
             if !note.is_empty() {
-                notes.insert(0, note.to_string());
+                notes.insert(usize::from(not_open), note.to_string());
             }
         }
         if json {
@@ -681,6 +674,7 @@ impl JsonRow<'_> {
         use super::inbox::json_str;
         let string = |s: Option<&str>| s.map_or("null".to_string(), json_str);
         let number = |n: Option<usize>| n.map_or("null".to_string(), |n| n.to_string());
+        let flag = |b: Option<bool>| b.map_or("null".to_string(), |b| b.to_string());
         let counts = |i: usize| number(self.counts.map(|c| c[i]));
         let last = (self.last)
             .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
@@ -694,7 +688,7 @@ impl JsonRow<'_> {
             self.workspace,
             string(self.path.as_deref().and_then(Path::to_str)),
             string(self.parent),
-            self.follows.map_or("null".to_string(), |f| f.to_string()),
+            flag(self.follows),
             string(self.creator),
             string(self.base.as_deref()),
             counts(0),
@@ -704,7 +698,7 @@ impl JsonRow<'_> {
             string(self.status.as_deref()),
             notes.join(","),
             self.stale,
-            self.open.map_or("null".to_string(), |o| o.to_string()),
+            flag(self.open),
         );
         if let Some((added, removed)) = self.lines {
             out += &format!(",\"added\":{added},\"removed\":{removed}");
@@ -754,24 +748,26 @@ fn rows(
     })
 }
 
-/// Of `rows`, the workspaces `open` holds for, and the rows they sit under.
+/// Of `rows`, the workspaces `open` holds for and the rows they sit under,
+/// and how many workspaces that leaves out.
 fn open_rows<W>(
     rows: Vec<(usize, String, Option<W>)>,
     open: impl Fn(&str) -> bool,
-) -> Vec<(usize, String, Option<W>)> {
-    let is_open: Vec<bool> = (rows.iter())
-        .map(|(_, branch, workspace)| workspace.is_some() && open(branch))
-        .collect();
-    let mut keep = is_open.clone();
-    // A row's descendants follow it, deeper, until one as deep or less.
-    for (i, (depth, _, _)) in rows.iter().enumerate() {
-        let below = rows[i + 1..].iter().take_while(|(d, _, _)| d > depth);
-        keep[i] |= is_open[i + 1..][..below.count()].iter().any(|open| *open);
-    }
-    let mut keep = keep.into_iter();
-    rows.into_iter()
-        .filter(|_| keep.next() == Some(true))
-        .collect()
+) -> (Vec<(usize, String, Option<W>)>, usize) {
+    // From the last: a row less deep than the last one kept is what that
+    // one sits under (the rows between are as deep as it, or deeper).
+    let (mut under, mut hidden) = (0, 0);
+    let keep = |(depth, branch, workspace): &(usize, String, Option<W>)| {
+        let keep = *depth < under || (workspace.is_some() && open(branch));
+        match keep {
+            true => under = *depth,
+            false => hidden += usize::from(workspace.is_some()),
+        }
+        keep
+    };
+    let mut rows: Vec<_> = rows.into_iter().rev().filter(keep).collect();
+    rows.reverse();
+    (rows, hidden)
 }
 
 /// `rows` by creator (`gitfold list --by-creator`): the workspaces, and the
@@ -892,7 +888,8 @@ pub struct ListArgs {
     pub counts: bool,
     /// One JSON object a line instead of the table, for tools: each branch
     /// with its parent and creator (the trees, both ways), workspace path,
-    /// base, counts (null when not known), last change and notes.
+    /// base, counts (null when not known), last change, notes, and whether
+    /// its workspace is open (every one is listed).
     #[arg(long)]
     pub json: bool,
     /// Each workspace under the one whose Claude Code session made it (a
@@ -970,9 +967,10 @@ mod tests {
             row(1, "b1", true),
             row(0, "c", true),
         ];
-        let shown = open_rows(rows, |b| matches!(b, "a2" | "c" | "a1"));
+        let (shown, hidden) = open_rows(rows, |b| matches!(b, "a2" | "c" | "a1"));
         let names: Vec<&str> = shown.iter().map(|(_, b, _)| b.as_str()).collect();
         // `a1` has no workspace: shown for `a2` under it only.
         assert_eq!(names, ["a", "a1", "a2", "c"]);
+        assert_eq!(hidden, 3, "a3, b and b1");
     }
 }

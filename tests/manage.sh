@@ -119,7 +119,7 @@ eq "--counts: worked out here, workspace with changes" "2 1" "$(echo "$out" | aw
 eq "  committed workspace is clean" "0 0" "$(echo "$out" | awk '$1 == "two" { print $2, $3 }')"
 eq "changes unmounted: the same" "$EXPECT" "$("$BIN" -C "$REPO" changes agent/one 2>&1)"
 check "  --json: none open" sh -c "'$BIN' -C '$REPO' list --json 2>/dev/null | grep -F '\"branch\":\"agent/one\"' | grep -qF '\"open\":false'"
-check "  not marked for it: nothing is mounted" sh -c "! grep -q 'not open' <<<'$out'"
+eq "  not marked for it: nothing is mounted" "" "$(grep 'not open' <<<"$out")"
 # Mounted: only the open ones by default; all with -a, and in --json.
 mount_fs
 ls "$MNT/agent/one" >/dev/null
@@ -127,8 +127,9 @@ out=$("$BIN" -C "$REPO" list 2>"$T/shut.err")
 eq "list mounted: a workspace not open isn't shown" "" "$(awk '$1 == "two"' <<<"$out")"
 check "  said, with how to see it" grep -q "1 not open, not shown: .gitfold list -a" "$T/shut.err"
 check "  the open one is" grep -q "^agent/one " <<<"$out"
-check "list -a: shown, marked" sh -c "'$BIN' -C '$REPO' list -a 2>/dev/null | grep '^two ' | grep -qF '(not open)'"
-check "  the open one unmarked" sh -c "! '$BIN' -C '$REPO' list --all 2>/dev/null | grep '^agent/one ' | grep -qF 'not open'"
+A=$("$BIN" -C "$REPO" list -a 2>/dev/null)
+eq "list -a: shown, marked first; the open one unmarked" "two" "$(grep -F '(not open' <<<"$A" | awk '{ print $1 }')"
+eq "  --all: the same" "$A" "$("$BIN" -C "$REPO" list --all 2>/dev/null)"
 J=$("$BIN" -C "$REPO" list --json 2>/dev/null)
 check "list --json: every one, open or not" sh -c "grep -F '\"branch\":\"two\"' | grep -qF '\"open\":false'" <<<"$J"
 check "  an open one" sh -c "grep -F '\"branch\":\"agent/one\"' | grep -qF '\"open\":true'" <<<"$J"
