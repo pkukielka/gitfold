@@ -131,10 +131,13 @@ pub fn run(options: Options) -> Result<()> {
     control::serve(listener, move |request| match request {
         Request::Remove { name, force, check } => match check {
             true => removal.check(&name, force),
-            false => removal.remove(&name, force).inspect(|done| {
+            false => {
+                let removed = removal.remove(&name, force);
+                // Whatever came of it: one that failed part way may have
+                // deleted the workspace.
                 counter.forget(&name);
-                log::info!("{done}")
-            }),
+                removed.inspect(|done| log::info!("{done}"))
+            }
         },
         Request::Version => Ok(crate::VERSION.to_string()),
         Request::List => counter.list(),

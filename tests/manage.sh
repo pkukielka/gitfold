@@ -86,6 +86,7 @@ check "  the workspace, its path, its counts" grep -qF \
 # as they were, marked, while it is counted again.
 of() { "$BIN" -C "$REPO" list 2>/dev/null | awk -v b="$1" '$1 == b { print $2, $3, $4 }'; }
 until_counts() { for _ in $(seq 100); do [ "$(of agent/one)" = "$1" ] && return 0; sleep 0.1; done; return 1; }
+sleep 0.5                                     # a pass the lists above started, done
 echo more >"$W1/more.txt"; sleep 6            # no longer just counted
 eq "changed since counted: the counts as they were, marked" "2~ 1~ 0~|0 0 0" "$(of agent/one)|$(of two)"
 check "  then counted again" until_counts "3 1 0"

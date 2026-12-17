@@ -288,7 +288,7 @@ pub fn serve(
                             Err(Full((mut stream, _))) => {
                                 let busy = "the gitfold daemon is busy (a removal under way?): \
                                             try again";
-                                reply(&mut stream, Err(anyhow::anyhow!(busy)));
+                                reply(&mut stream, Err(Refusal::InUse.error(busy)));
                             }
                             // No thread to answer: none given, as the client says.
                             Err(Disconnected(_)) => {}
