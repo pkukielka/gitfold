@@ -123,20 +123,13 @@ impl Tree {
     /// The tree of the repository of `common_dir` (`git::init` done); an
     /// unreadable config fails (T5).
     pub fn read(common_dir: &Path) -> Result<Tree> {
-        Ok(Tree::of_config(
-            common_dir,
-            &Local::read_checked(common_dir)?,
-        ))
+        Ok(Tree::of_config(&Local::read_checked(common_dir)?))
     }
 
     /// The tree of the repository of `common_dir` (`git::init` done), its
     /// config read as `local` (checked, as `read` does).
-    pub fn of_config(common_dir: &Path, local: &Local) -> Tree {
-        let mut tree = Tree::of(
-            local.parents(),
-            git::root_branch(common_dir),
-            git::branch_exists,
-        );
+    pub fn of_config(local: &Local) -> Tree {
+        let mut tree = Tree::of(local.parents(), git::root_branch(), git::branch_exists);
         for branch in tree.parents.keys() {
             match local.follow(branch) {
                 Ok(Some(false)) => _ = tree.unfollowed.insert(branch.clone()),

@@ -342,13 +342,15 @@ pub fn default_compare_target(common_dir: &Path) -> Result<Option<String>> {
 /// clone's `origin/HEAD` can point nowhere). `None`: no known root. Local
 /// `main` and `origin/main` are the same root. Not `default_compare_target`
 /// (see the note above).
-pub fn root_branch(common_dir: &Path) -> Option<String> {
-    let head = cmd::output(
-        common_dir,
-        &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"],
-    )
-    .ok()
-    .map(|out| String::from_utf8_lossy(&out).trim().to_string());
+pub fn root_branch() -> Option<String> {
+    // What `git symbolic-ref -q` says, read here: `gitfold list` runs no git.
+    let head = with_repo(|repo| {
+        let head = repo.try_find_reference("refs/remotes/origin/HEAD").ok()??;
+        match head.target() {
+            gix::refs::TargetRef::Symbolic(name) => Some(name.as_bstr().to_string()),
+            gix::refs::TargetRef::Object(_) => None,
+        }
+    });
     let candidates = head.into_iter().chain(
         [
             "refs/heads/main",

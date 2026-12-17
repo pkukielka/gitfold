@@ -860,7 +860,15 @@ fn tree_notes(
     if !gone && tree.follows(branch) {
         let behind = || -> Result<bool> {
             let (from, tip) = (git::resolve(parent)?.id, git::branch_tip(branch)?.id);
-            Ok(!follow::is_ancestor(common_dir, from, tip)?)
+            // As `git merge-base --is-ancestor`, without a git process for
+            // every branch that follows one.
+            if from == tip {
+                return Ok(false);
+            }
+            let base = git::with_repo(|repo| -> Result<_> {
+                Ok(repo.merge_base(from, tip)?.map(|id| id.detach()))
+            })?;
+            Ok(base != Some(from))
         };
         let paused = behind().and_then(|behind| match behind {
             true => paused(common_dir, tree, branch),
