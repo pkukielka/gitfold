@@ -629,11 +629,11 @@ only by becoming an upper one (real times from then on); an invisible rebase
 changes no names. An upper directory that is a lower one again (removed from
 upper once empty) has the constant time back, with the names the commits
 since gave it: all tracked, as upper holds nothing below it, so the listing
-git cached for that time (no untracked names) still holds. Checked against uncached runs: files and directories added
-and removed in lower and upper directories, `.gitignore` edits, commits,
-`stash -u`, `clean`, a rebase. Lower directories, dated 2020-01-01, are never
-too recent to trust ("racy"), unlike a fresh native checkout's in its first
-second.
+git cached for that time (no untracked names) still holds. Checked against
+uncached runs: files and directories added and removed in lower and upper
+directories, `.gitignore` edits, commits, `stash -u`, `clean`, a rebase. Lower
+directories, dated 2020-01-01, are never too recent to trust ("racy"), unlike
+a fresh native checkout's in its first second.
 
 ### Names with slashes: one directory per component
 

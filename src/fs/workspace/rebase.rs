@@ -504,17 +504,35 @@ impl Workspace {
     /// Removes upper directory `dir` if it only repeats the base's: empty,
     /// over a directory the base shows there (the view keeps it, with a lower
     /// directory's times), not opaque (that one hides the base's entries) and
-    /// with the mode gitfold gives (a `chmod` stays). The caller holds
-    /// `layers` exclusively: nothing is created in it meanwhile. Whether it
-    /// did; the caller then calls `changed` (listings name it an upper one).
+    /// with the mode gitfold gives (a `chmod` stays). The directory it was in
+    /// keeps its mtime: no name changed in the view (git's untracked cache,
+    /// `gitfold list`'s `last`). The caller holds `layers` exclusively:
+    /// nothing is created in it meanwhile. Whether it did; the caller then
+    /// calls `changed` (listings name it an upper one).
     fn prune_upper_dir(&self, store: &Store, layers: &Layers, dir: &[u8]) -> bool {
         if dir.is_empty() || !self.over_base_dir(store, layers, dir) {
             return false;
         }
+        // Below a symlink that replaced a directory, the path leads out of
+        // upper.
+        if !ancestors(dir).all(|above| self.is_upper_dir(above)) {
+            return false;
+        }
         let upper = self.upper_path(dir);
         let plain = |meta: fs::Metadata| meta.mode() & 0o7777 == DIR_MODE;
+        if !fs::symlink_metadata(&upper).is_ok_and(plain) {
+            return false;
+        }
+        let above = self.upper_path(parent(dir));
+        let mtime = fs::symlink_metadata(&above).and_then(|meta| meta.modified());
         // A directory or not, empty or not, is `rmdir`'s to tell.
-        fs::symlink_metadata(&upper).is_ok_and(plain) && fs::remove_dir(&upper).is_ok()
+        if fs::remove_dir(&upper).is_err() {
+            return false;
+        }
+        if let Ok(mtime) = mtime {
+            let _ = set_times(&above, None, Some(mtime));
+        }
+        true
     }
 
     /// Whether the base shows a directory at `dir` that an upper directory
@@ -527,22 +545,11 @@ impl Workspace {
 
     /// Removes the upper directories above the dropped files `paths` that
     /// are left empty (`prune_upper_dir`), each after those below it: one
-    /// two of the files were in goes once both of theirs did. Only real
-    /// directories all the way down: below a symlink that replaced one, a
-    /// path leads out of upper.
+    /// two of the files were in goes once both of theirs did.
     fn prune_above(&self, store: &Store, layers: &Layers, paths: &[Vec<u8>]) {
         // In order, a directory comes before those below it.
         let dirs: BTreeSet<&[u8]> = paths.iter().flat_map(|path| ancestors(path)).collect();
-        let mut real = Vec::new();
-        let mut is_real = HashSet::new();
-        for dir in dirs {
-            let above = parent(dir);
-            if (above.is_empty() || is_real.contains(above)) && self.is_upper_dir(dir) {
-                is_real.insert(dir);
-                real.push(dir);
-            }
-        }
-        for dir in real.into_iter().rev() {
+        for dir in dirs.into_iter().rev() {
             self.prune_upper_dir(store, layers, dir);
         }
     }
@@ -552,30 +559,23 @@ impl Workspace {
     /// went with them, and those of files removed in the workspace (they
     /// stay until the next mount). For its sync thread, once: upper is
     /// listed under no lock, then the directories go in batches, each
-    /// re-checked under the exclusive one. The directory each was in keeps
-    /// its mtime: nothing changed in the workspace (`gitfold list`'s `last`).
-    /// Given up if the workspace is being removed, which waits for this
-    /// thread; returns whether it was done.
+    /// re-checked under the exclusive one. Given up if the workspace is
+    /// being removed, which waits for this thread; returns whether it was
+    /// done.
     pub fn prune_empty_dirs(&self, store: &Store) -> bool {
         let removing = || self.removing.load(Ordering::Acquire);
         let mut empty = Vec::new();
         self.empty_below(store, b"", &mut empty);
         let mut pruned = 0;
         for batch in empty.chunks(DROP_BATCH) {
+            // Also: the listing was cut short (`empty_below`).
             if removing() {
-                break;
+                return false;
             }
             let layers = self.exclusive();
-            let prune = |dir: &&Vec<u8>| {
-                let above = self.upper_path(parent(dir));
-                let mtime = fs::symlink_metadata(&above).and_then(|meta| meta.modified());
-                let pruned = self.prune_upper_dir(store, &layers, dir);
-                if pruned && let Ok(mtime) = mtime {
-                    let _ = set_times(&above, None, Some(mtime));
-                }
-                pruned
-            };
-            let n = batch.iter().filter(prune).count();
+            let n = (batch.iter())
+                .filter(|dir| self.prune_upper_dir(store, &layers, dir))
+                .count();
             if n > 0 {
                 self.changed();
             }

@@ -283,7 +283,13 @@ impl Walk<'_> {
                 .as_ref()
                 .and_then(|t| t.find(name.as_bytes()))
                 .map(Lower::of);
-            let meta = entry.metadata()?;
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                // Gone since listed: the mount drops from upper what the
+                // base holds (a file identical to it, a directory left empty).
+                Err(e) if not_found(&e) => continue,
+                Err(e) => return Err(e.into()),
+            };
             self.saw(&meta);
             if meta.is_dir() {
                 let below = match lower {

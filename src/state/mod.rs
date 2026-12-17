@@ -246,7 +246,7 @@ impl PathTree {
 
 /// The path prefixes of `path` at `/` boundaries, shortest first, excluding
 /// `path`.
-pub fn ancestors(path: &[u8]) -> impl DoubleEndedIterator<Item = &[u8]> {
+pub fn ancestors(path: &[u8]) -> impl Iterator<Item = &[u8]> {
     path.iter()
         .enumerate()
         .filter(|(_, b)| **b == b'/')
