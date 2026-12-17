@@ -32,8 +32,11 @@ wait_pin() {
     return 1
 }
 # The workspace as seen through the mount: names, types, modes, sizes, content.
+# Not a directory's size: it tells whether upper holds it, which changes
+# without the view changing (made to hold a changed file, removed once empty).
 view() {
-    (cd "$W" && find . -path ./.git -prune -o -printf '%p %y %m %s\n' | sort &&
+    (cd "$W" && find . -path ./.git -prune -o -type d -printf '%p %y %m\n' -o \
+        -printf '%p %y %m %s\n' | sort &&
         find . -path ./.git -prune -o -type f -print0 | sort -z | xargs -0 md5sum) | md5sum
 }
 upper_files() { find "$STATE/upper" -type f -o -type l | wc -l; }
@@ -266,6 +269,37 @@ unmount_fs; mount_fs
 eq "stamps survive remount" "$st" "$(stat -c '%i %Y %Z %s' "$W/a.txt")"
 check "clean after second remount" clean
 check "no sync errors logged" sh -c "! grep -q 'moving the base' '$LOG'"
+
+echo "== directories left empty by dropped files leave upper"
+upper_dirs() { (cd "$STATE/upper" && find . -mindepth 1 -type d | sort | paste -sd' '); }
+# Waits until upper holds just the directories $1.
+upper_dirs_are() {
+    for _ in $(seq 100); do [ "$(upper_dirs)" = "$1" ] && return 0; sleep 0.1; done
+    return 1
+}
+mkdir -p "$W/p/q/r" "$W/k/own" "$W/m"     # k/own: empty, the user's (not git's)
+echo 1 >"$W/p/q/r/f.txt"; echo 1 >"$W/k/f.txt"; echo 1 >"$W/m/f.txt"
+echo x >>"$W/many/f2.txt"
+chmod 750 "$W/m"
+G add -A; G commit -qm dirs
+check "base follows" wait_base
+check "the committed files dropped" upper_empty
+check "their directories too, but the user's and a chmod's" upper_dirs_are "./k ./k/own ./m"
+eq "shown as before" "1 1 1" "$(cat "$W/p/q/r/f.txt" "$W/k/f.txt" "$W/m/f.txt" | paste -sd' ')"
+check "the user's directory still there" test -d "$W/k/own"
+eq "the mode kept" 750 "$(stat -c %a "$W/m")"
+check "clean" clean
+# Left by an older gitfold, or by files removed since: gone once a mount. An
+# empty directory that replaced the base's (opaque) hides its files: kept.
+chmod 755 "$W/m"; rm -r "$W/many"; mkdir "$W/many"
+unmount_fs
+mkdir -p "$STATE/upper/p/q" "$STATE/upper/m"
+mount_fs; ls "$W" >/dev/null
+check "empty directories over the base's removed" upper_dirs_are "./k ./k/own ./many"
+eq "the replaced directory still empty" "" "$(ls "$W/many")"
+check "the others as before" test -f "$W/m/f.txt" -a -f "$W/p/q/r/f.txt" -a -d "$W/k/own"
+rmdir "$W/k/own" "$W/many"; G checkout -q -- many
+check "clean" clean
 
 echo "== a large move: the workspace answers while identical files are dropped"
 R branch big

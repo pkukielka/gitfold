@@ -914,6 +914,13 @@ lock and drops those a `stat` under the exclusive lock shows unchanged since
 (files changed in the last second wait for a later pass: timestamps move in
 coarse ticks, so a write right after the hash could leave the `stat` as it
 was).
+A dropped file's directories go from upper with it once they are empty, and
+once per mount so do the empty ones left before: else upper keeps a skeleton
+of the tree that every walk of it pays for (`gitfold list`'s counts). Only a
+directory that merges with one of the base's is removed, so it stays in the
+view, with a lower directory's size and times again; an opaque one (it hides
+the base's entries), one the base lacks (the user made it) and one with a
+changed mode stay.
 Then it points `refs/gitfold/<id>` at the base, retrying on every pass until
 that succeeds. The daemon also syncs every open workspace when it exits
 (`Workspaces::sync_all`), and `gitfold remove` catches a workspace up offline if

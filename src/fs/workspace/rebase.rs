@@ -36,7 +36,9 @@
 //! Which base file each shows over is read under the shared lock; the file is
 //! hashed under none, and its `stat` re-checked under the exclusive lock,
 //! briefly, before it is dropped. Files changed in the last second wait for a
-//! later pass.
+//! later pass. The upper directories a dropped file leaves empty go with it
+//! (`prune_above`), and once per mount those left empty before
+//! (`prune_empty_dirs`): the view shows the base's directory there instead.
 //!
 //! A base moved to the branch's own new commits (not a move gitfold made, see
 //! `own_commits`) is a commit step, sent on for the conflict notices
@@ -55,6 +57,7 @@ use gix::objs::tree::EntryKind;
 use log::info;
 
 use super::times::{Stamp, shown_mtime};
+use super::write::DIR_MODE;
 use super::{Layers, Workspace};
 use crate::fs::views::Step;
 use crate::fsutil::not_found;
@@ -275,6 +278,11 @@ impl Workspace {
             self.limit_touched();
             Ok(())
         };
+        // Once a mount (not at its unmount, which shouldn't wait on it): the
+        // directories earlier drops left empty.
+        if fetch && rebased.is_ok() && !self.swept.swap(true, Ordering::Relaxed) {
+            self.prune_empty_dirs(store);
+        }
         // Retried every call until it succeeds, whatever else failed.
         let pinned = self.pin_base();
         rebased.and(dropped).and(pinned)
@@ -492,9 +500,114 @@ impl Workspace {
         layers.markers.sync()?;
         layers.times.save()?;
         let removed = self.remove_upper(&dropped);
+        self.prune_above(store, &layers, &dropped);
         self.changed();
         removed?;
         Ok((dropped.len(), later))
+    }
+
+    /// Removes upper directory `dir` if it only repeats the base's: empty,
+    /// over a directory the base shows there (the view keeps it, with a lower
+    /// directory's times), not opaque (that one hides the base's entries) and
+    /// with the mode gitfold gives (a `chmod` stays). The caller holds
+    /// `layers` exclusively: nothing is created in it meanwhile. Whether it
+    /// did; the caller then calls `changed` (listings name it an upper one).
+    fn prune_upper_dir(&self, store: &Store, layers: &Layers, dir: &[u8]) -> bool {
+        if dir.is_empty() || !self.over_base_dir(store, layers, dir) {
+            return false;
+        }
+        let upper = self.upper_path(dir);
+        let plain = |meta: fs::Metadata| meta.is_dir() && meta.mode() & 0o7777 == DIR_MODE;
+        // Empty or not is `rmdir`'s to tell.
+        fs::symlink_metadata(&upper).is_ok_and(plain) && fs::remove_dir(&upper).is_ok()
+    }
+
+    /// Whether the base shows a directory at `dir` that an upper directory
+    /// there merges with (it isn't opaque).
+    fn over_base_dir(&self, store: &Store, layers: &Layers, dir: &[u8]) -> bool {
+        let lower = self.visible_lower(store, layers, dir);
+        matches!(lower, Some(Lower::Tree(_) | Lower::Gitlink))
+            && !layers.markers.opaque.contains(dir)
+    }
+
+    /// Removes the upper directories above the dropped files `paths` that
+    /// are left empty (`prune_upper_dir`), each path's up to the first kept:
+    /// they were made to hold the files, and anything walking upper (`gitfold
+    /// list`'s counts) would pay for them from then on.
+    fn prune_above(&self, store: &Store, layers: &Layers, paths: &[Vec<u8>]) {
+        let mut kept = HashSet::new();
+        for path in paths {
+            let mut dirs: Vec<&[u8]> = ancestors(path).collect();
+            while let Some(dir) = dirs.pop() {
+                if kept.contains(dir) || !self.prune_upper_dir(store, layers, dir) {
+                    kept.insert(dir);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Removes the empty directories upper holds over the base's
+    /// (`prune_upper_dir`): those dropped files left before their directories
+    /// went with them, and those of files since removed. Upper is listed
+    /// under no lock, then the directories go in batches, each re-checked
+    /// under the exclusive one.
+    fn prune_empty_dirs(&self, store: &Store) {
+        let mut empty = Vec::new();
+        self.empty_below(store, b"", &mut empty);
+        let mut pruned = 0;
+        for batch in empty.chunks(DROP_BATCH) {
+            let layers = self.exclusive();
+            let n = (batch.iter())
+                .filter(|dir| self.prune_upper_dir(store, &layers, dir))
+                .count();
+            if n > 0 {
+                self.changed();
+            }
+            pruned += n;
+        }
+        if pruned > 0 {
+            info!(
+                "workspace {}: {pruned} empty directories removed from upper",
+                self.state.branch
+            );
+        }
+    }
+
+    /// Adds to `empty` the upper directories below `dir` that merge with the
+    /// base's and hold nothing but such directories, each after those below
+    /// it; returns whether `dir` holds nothing else. Not into the others:
+    /// what is below a directory the base lacks isn't over the base either.
+    fn empty_below(&self, store: &Store, dir: &[u8], empty: &mut Vec<Vec<u8>>) -> bool {
+        let Ok(entries) = fs::read_dir(self.upper_path(dir)) else {
+            return false;
+        };
+        let mut nothing_else = true;
+        let mut dirs = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(entry) if entry.file_type().is_ok_and(|t| t.is_dir()) => {
+                    dirs.push(join(dir, entry.file_name().as_encoded_bytes()));
+                }
+                _ => nothing_else = false,
+            }
+        }
+        // Not held while listing below: a request waiting to change the
+        // workspace would hold up all the others meanwhile.
+        let over_base: Vec<bool> = {
+            let layers = self.shared();
+            (dirs.iter())
+                .map(|dir| self.over_base_dir(store, &layers, dir))
+                .collect()
+        };
+        for (dir, over_base) in dirs.into_iter().zip(over_base) {
+            if over_base && self.empty_below(store, &dir, empty) {
+                empty.push(dir);
+            } else {
+                nothing_else = false;
+            }
+        }
+        nothing_else
     }
 
     fn remove_upper(&self, paths: &[Vec<u8>]) -> io::Result<()> {

@@ -30,7 +30,7 @@ use crate::store::{Lower, Store};
 /// Mode of directories created in upper to hold changed files: what the
 /// directory showed as before (lower directories are 0755), independent of the
 /// daemon's umask.
-const DIR_MODE: u32 = 0o755;
+pub(super) const DIR_MODE: u32 = 0o755;
 
 /// Limits of copy-on-rename (see `Workspace::materialize`): renaming a directory
 /// with more lower content returns EXDEV.
