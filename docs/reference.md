@@ -321,10 +321,18 @@ stderr), which takes seconds on a large repository. Ignored files are as the
 mount's own
 environment (`core.excludesFile`, `$XDG_CONFIG_HOME`) has them. One it can't
 count (a partial clone missing objects) shows `-` with a note saying why.
-Unmounted (or with a mount too old to tell them) they show `-`, and `gitfold
-list --counts` works them out itself, loading each workspace's base tree
-(seconds on a large repository). `--stat` adds the lines added and removed in
-total, reading every changed file (with `--counts`). It shows the
+With nothing mounted, `list` shows the counts the last mounted gitfold left
+(in `.git/gitfold/.counts`, written as it counts and when it unmounts), and
+still counts nothing itself. It marks them `~` where they may no longer hold:
+the workspace changed after it was last counted, its base moved since, or
+that gitfold died instead of unmounting. A workspace that gitfold never
+counted shows `-`, and its `last` then knows only of commits and deletions.
+Ignore rules changed since the unmount don't show in them, and after a
+gitfold that died `last` is as old as its last count.
+With a mount too old to tell the counts they show `-` too. `gitfold list
+--stat` works the counts out itself, loading each workspace's base tree
+(seconds on a large repository), and adds the lines added and removed in
+total, reading every changed file. It shows the
 tree of branches too: each branch under its parent (`└─`; the main branch's
 children at the top), branches without a workspace only if they have a parent
 or children, whether each follows its parent (`follow`: on or off), and a note
@@ -341,7 +349,8 @@ one), `path` (when mounted), `parent` (a local branch's name, else the full
 ref, e.g. `refs/remotes/origin/main`) and `follows`, `creator`, `base` (the
 full id), `changed`, `deleted` and `ignored` (`null` when not counted), `last`
 (seconds since the epoch), `status` (what its agent says), `notes`, `stale`
-(the counts are from before the workspace's last change) and `open` (whether
+(the counts are from before the workspace's last change, or with nothing
+mounted may be) and `open` (whether
 it is open in the mount; `null` for a branch without a workspace, or when the
 mount doesn't tell), with
 `added` and `removed` under `--stat` and `error` for a workspace that can't be

@@ -114,18 +114,59 @@ out=$("$BIN" -C "$REPO" remove agent/one 2>&1)
 eq "remove of a workspace with changes refused while mounted" yes "$(grep -q uncommitted <<<"$out" && echo yes)"
 check "prune refused while mounted" fails "$BIN" -C "$REPO" prune
 check "the git common directory is what is locked" fails flock -n "$COMMON" true
+check "counted again after the removal refused (its counts forgotten)" until_counts "2 1 0"
 unmount_fs
+KEPT=$COMMON/gitfold/.counts
+row() { awk -v b="$1" '$1 == b { print $2, $3, $4, ($6 ~ /^[0-9]+[smhd]$/ ? "yes" : $6) }'; }
 out=$("$BIN" -C "$REPO" list 2>"$T/list.err")
-eq "unmounted: no counts (each base's tree would be loaded), the rest shown" "- - - yes" \
-    "$(echo "$out" | awk '$1 == "agent/one" { print $2, $3, $4, ($6 ~ /^[0-9]+s$/ ? "yes" : $6) }')"
-check "  saying how to have them" grep -q -- "--counts" "$T/list.err"
-check "  --json: counts null, no path" sh -c "'$BIN' -C '$REPO' list --json 2>/dev/null | grep -F '\"branch\":\"agent/one\"' | grep -qF '\"path\":null,\"parent\":null,\"follows\":null,\"creator\":null,\"base\":\"$(R rev-parse agent/one)\",\"changed\":null,\"deleted\":null,\"ignored\":null,'"
+eq "unmounted: the counts the mounted gitfold left, the rest shown" "2 1 0 yes|0 0 0 yes" \
+    "$(row agent/one <<<"$out")|$(row two <<<"$out")"
+eq "  nothing to say about them" "" "$(cat "$T/list.err")"
+check "  --json: the same, not stale, no path" sh -c "'$BIN' -C '$REPO' list --json 2>/dev/null | grep -F '\"branch\":\"agent/one\"' | grep -F '\"stale\":false' | grep -qF '\"path\":null,\"parent\":null,\"follows\":null,\"creator\":null,\"base\":\"$(R rev-parse agent/one)\",\"changed\":2,\"deleted\":1,\"ignored\":0,'"
+# A base moved while unmounted: what was counted isn't the workspace any more.
+cp "$COMMON/gitfold/two/base" "$T/two.base"; R rev-parse main >"$COMMON/gitfold/two/base"
+eq "  a base moved since: its counts marked, the others not" "0~ 0~ 0~|2 1 0" "$(of two)|$(of agent/one)"
+cp "$T/two.base" "$COMMON/gitfold/two/base"
+cp "$KEPT" "$T/kept"
+"$BIN" -C "$REPO" remove --check agent/one >/dev/null 2>&1; "$BIN" -C "$REPO" remove agent/one >/dev/null 2>&1
+"$BIN" -C "$REPO" branch two --with-changes --from agent/one >/dev/null 2>&1
+eq "  a removal refused changes nothing, nor a fork: counts kept" "2 1 0|0 0 0" "$(of agent/one)|$(of two)"
+# A workspace made or removed with nothing mounted isn't the one counted.
+fake() { printf 'tmpw\t0\t0\t9\t9\t9\t-\t\t0\t%s\n' "$(cat "$COMMON/gitfold/two/base")" >>"$KEPT"; }
+fake; "$BIN" -C "$REPO" branch tmpw --with-changes --from two >/dev/null 2>&1
+eq "  a workspace made unmounted: no counts of one before it" "- - -|2 1 0" "$(of tmpw)|$(of agent/one)"
+fake; eq "    (as they would show)" "9 9 9" "$(of tmpw)"
+check "  one removed unmounted" sh -c "'$BIN' -C '$REPO' remove tmpw >/dev/null 2>&1 && test ! -e '$COMMON/gitfold/tmpw'"
+R branch -qD tmpw
+eq "    its counts dropped, the others kept" "0|2 1 0" "$(grep -c '^tmpw	' "$KEPT")|$(of agent/one)"
+rm "$KEPT"
+out=$("$BIN" -C "$REPO" list 2>"$T/list.err")
+eq "none left: no counts (each base's tree would be loaded), the rest shown" "- - - yes" "$(row agent/one <<<"$out")"
+check "  saying how to have them" grep -q -- "list --stat" "$T/list.err"
+check "  --json: counts null" sh -c "'$BIN' -C '$REPO' list --json 2>/dev/null | grep -F '\"branch\":\"agent/one\"' | grep -qF '\"changed\":null,\"deleted\":null,\"ignored\":null,'"
+out=$("$BIN" -C "$REPO" list --stat 2>/dev/null)
+eq "--stat: worked out here, workspace with changes" "2 1 0 +2 -1" "$(echo "$out" | awk '$1 == "agent/one" { print $2, $3, $4, $5, $6 }')"
 out=$("$BIN" -C "$REPO" list --counts 2>/dev/null)
-eq "--counts: worked out here, workspace with changes" "2 1" "$(echo "$out" | awk '$1 == "agent/one" { print $2, $3 }')"
+eq "--counts: still taken, the same without the lines" "2 1" "$(echo "$out" | awk '$1 == "agent/one" { print $2, $3 }')"
 eq "  committed workspace is clean" "0 0" "$(echo "$out" | awk '$1 == "two" { print $2, $3 }')"
+eq "  no longer in the help" "" "$("$BIN" list --help 2>&1 | grep -e '--counts ')"
+# A gitfold that died left its counts as they were when it last counted.
+cp "$T/kept" "$KEPT"
+mount_fs
+check "mounted: what the last one left is gone" test ! -e "$KEPT"
+ls "$MNT/agent/one" >/dev/null                # open: shown
+check "  counted" until_counts "2 1 0"
+check "  and kept" sh -c "for _ in \$(seq 50); do test -e '$KEPT' && exit 0; sleep 0.1; done; exit 1"
+echo more >"$MNT/agent/one/more.txt"
+kill -9 $PID; wait $PID 2>/dev/null
+"$BIN" unmount "$MNT" >/dev/null 2>&1
+eq "after a crash: the counts it last kept, all marked" "2~ 1~ 0~|0~ 0~ 0~" "$(of agent/one)|$(of two)"
+check "  --json: stale" sh -c "'$BIN' -C '$REPO' list --json 2>/dev/null | grep -F '\"branch\":\"agent/one\"' | grep -F '\"changed\":2,' | grep -qF '\"stale\":true'"
+mount_fs; rm "$MNT/agent/one/more.txt"; unmount_fs
+eq "unmounted before anything was counted: none" "- - -" "$(of agent/one)"
 eq "changes unmounted: the same" "$EXPECT" "$("$BIN" -C "$REPO" changes agent/one 2>&1)"
 check "  --json: none open" sh -c "'$BIN' -C '$REPO' list --json 2>/dev/null | grep -F '\"branch\":\"agent/one\"' | grep -qF '\"open\":false'"
-eq "  not marked for it: nothing is mounted" "" "$(grep 'not open' <<<"$out")"
+eq "  not marked for it: nothing is mounted" "" "$("$BIN" -C "$REPO" list 2>/dev/null | grep 'not open')"
 # Mounted: only the open ones by default; all with -a, and in --json.
 mount_fs
 ls "$MNT/agent/one" >/dev/null

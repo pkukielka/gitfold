@@ -85,7 +85,9 @@ enum Command {
     /// they sit under; every one with -a, or with nothing mounted. For each: how many files it changed and deleted (uncommitted), how many
     /// ignored files it holds, its base commit, how long ago it last changed
     /// (a file written, created or deleted, or a commit), and notes (branch
-    /// deleted, base behind). Branches built on others are shown as a tree,
+    /// deleted, base behind). The counts are as the mounted gitfold has
+    /// them, or as the last one left them: `~` after those that may be out
+    /// of date, `-` for none. Branches built on others are shown as a tree,
     /// each under its parent, with a column saying whether it follows it;
     /// branches without a workspace are listed too if they have a parent or
     /// children. Notes say when something needs doing: a conflict, following

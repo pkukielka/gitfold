@@ -96,6 +96,9 @@ pub fn branch(repo: &Path, args: BranchArgs) -> Result<()> {
         };
         let forked = super::local_or_daemon(&common_dir, &request, "branch --with-changes", || {
             fork::fork(&common_dir, &source, name, None, |dst| {
+                // Being made (its checks passed): a workspace of this name
+                // before isn't the one `list` was left counts of.
+                crate::state::status::forget_kept(&common_dir, name);
                 fork::copy_stored(&common_dir, &source, dst)
             })
         });

@@ -281,9 +281,9 @@ the same with each workspace's uncommitted work.
   and what they sit under; `-a` shows every one, as does `--json` (with
   `open`). The mount keeps the counts and tells them at once (`-` for a
   moment after mounting, a `~` after counts from before the workspace's last
-  change: run it again); unmounted they show `-` unless you add `--counts` (slow on a
-  large repository). `--stat` adds line
-  totals; `--by-creator` nests each subagent's workspace under the one whose
+  change: run it again); unmounted it shows the counts the mount left (`~`
+  where they may be out of date, `-` if it left none). `--stat` works the
+  counts out itself and adds line totals (slow on a large repository); `--by-creator` nests each subagent's workspace under the one whose
   session made it instead. `gitfold changes <BRANCH>` shows one's changed
   paths. All read stored state, so polling many workspaces is cheap.
 - **Cleaning up:** `gitfold remove <BRANCH>` deletes a workspace (its commits

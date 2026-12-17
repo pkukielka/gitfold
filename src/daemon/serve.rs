@@ -121,6 +121,8 @@ pub fn run(options: Options) -> Result<()> {
     let mounted = mountpoint.clone();
     let session = fuser::Session::new(fs, &mountpoint, &config)?;
     super::serving(&mountpoint);
+    counter.mounted();
+    let counts = Arc::clone(&counter);
     // Mounted: where and how commands mount it again (`cli::mount::mount_again`).
     if let Some(flags) = &flags
         && let Err(e) = crate::settings::set_mountpoint(&common_dir, &mountpoint, flags)
@@ -175,9 +177,11 @@ pub fn run(options: Options) -> Result<()> {
     // Ended by `exit` (a second signal): it exits now, with its own code,
     // cutting short what is left here.
     super::exiting();
-    if served.is_err() {
+    match served {
+        // Unmounted: nothing changes the workspaces from here on.
+        Ok(()) => counts.leave(),
         // The connection may still be there: aborted before exiting.
-        super::abort();
+        Err(_) => super::abort(),
     }
     Ok(served?)
 }
