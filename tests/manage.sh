@@ -78,6 +78,12 @@ A	1	0	new.txt
 eq "list: when each last changed (a file written; a commit)" "yes yes" "$(awk '$1 == "agent/one" || $1 == "two" { print ($6 ~ /^[0-9]+s$/ ? "yes" : $6) }' <<<"$L" | xargs)"
 eq "list mounted: the counts, from the mounted gitfold" "2 1 0|0 0 0" \
     "$(awk '$1 == "agent/one" || $1 == "two" { print $2, $3, $4 }' <<<"$L" | paste -sd'|')"
+# A client that connects and sends nothing holds up no other.
+perl -MIO::Socket::UNIX -e 'my $held = IO::Socket::UNIX->new(Peer => shift) or die; open(my $f, ">", shift); close $f; sleep 60' \
+    "$COMMON/gitfold/.control" "$T/silent.connected" & SILENT=$!
+for _ in $(seq 50); do [ -e "$T/silent.connected" ] && break; sleep 0.1; done
+eq "list while another client is silent: answered" "2 1 0" "$("$BIN" -C "$REPO" list 2>/dev/null | awk '$1 == "agent/one" { print $2, $3, $4 }')"
+check "  (it was still connected)" kill "$SILENT"; wait "$SILENT" 2>/dev/null
 J=$("$BIN" -C "$REPO" list --json 2>/dev/null)
 eq "list --json: a line a row, no header" "$(($(wc -l <<<"$L") - 1))" "$(wc -l <<<"$J")"
 check "  the workspace, its path, its counts" grep -qF \

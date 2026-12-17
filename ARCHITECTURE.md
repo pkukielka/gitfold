@@ -1479,7 +1479,9 @@ on the stored state can share:
   guessing. Requests that may take long, and `list`, which must not wait
   (`Request::own_thread`), are answered on threads of their own, the others
   in turn on one: `stop-prewarm` never waits behind a copy, nor `list` behind
-  a removal.
+  a removal. Each request is read on a thread of its own (up to 64 at once;
+  past that the loop reads one itself), so a client slow to send holds up no
+  other, and has 5 s in all to send it.
 - **In the daemon:** the branches are marked busy (`Workspaces::mark_busy`)
   while `creating` is held only to decide, so other workspaces open as usual.
   Readers (a fork's source) share a mark; removals, checks and a fork's target
