@@ -18,7 +18,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use gix::ObjectId;
@@ -499,34 +499,36 @@ pub fn counts(store: &Store, state: &StateDir) -> Result<Counts> {
 pub struct Told {
     /// The mount has it open (its directory was entered since mounting).
     pub open: bool,
-    /// Its counts as last worked out, or why they can't be; `None`: not yet.
-    pub counts: Option<std::result::Result<Counts, String>>,
-    /// It changed since they were worked out: they are being worked out
-    /// again.
+    /// Its files changed, deleted and ignored as last counted, or why they
+    /// can't be; `None`: not yet.
+    pub counts: Option<std::result::Result<[usize; 3], String>>,
+    /// When it last changed, as far as the mount knows: the newest entry of
+    /// its upper when counted, or what a request changed in it since.
+    pub last: Option<SystemTime>,
+    /// It changed since it was counted (it is being counted again).
     pub stale: bool,
+    /// How long ago it was counted, to the second.
+    pub age: Duration,
 }
 
 /// A line of the answer to `Request::List`, a workspace's (branch names
 /// hold no tab or newline): `branch TAB open TAB stale TAB changed TAB
-/// deleted TAB ignored TAB newest TAB why`, `open` and `stale` as `0` or `1`,
-/// `newest` in nanoseconds since the epoch (`-` for none), the counts all `-`
-/// if there are none yet, `why` they can't be worked out or empty. Fields
-/// may be added after these.
+/// deleted TAB ignored TAB last TAB why TAB age`, `open` and `stale` as `0`
+/// or `1`, the counts all `-` if there are none, `last` in nanoseconds since
+/// the epoch (`-` for none), `why` it can't be counted or empty, `age` in
+/// seconds. Fields may be added after these.
 pub fn list_line(branch: &str, told: &Told) -> String {
     let (counts, why) = match &told.counts {
-        Some(Ok(c)) => {
-            let newest = c
-                .newest
-                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
-            let newest = newest.map_or("-".to_string(), |d| d.as_nanos().to_string());
-            let counts = format!("{}\t{}\t{}\t{newest}", c.changed, c.deleted, c.ignored);
-            (counts, String::new())
+        Some(Ok([changed, deleted, ignored])) => {
+            (format!("{changed}\t{deleted}\t{ignored}"), String::new())
         }
-        Some(Err(why)) => ("-\t-\t-\t-".to_string(), why.replace(['\t', '\n'], " ")),
-        None => ("-\t-\t-\t-".to_string(), String::new()),
+        Some(Err(why)) => ("-\t-\t-".to_string(), why.replace(['\t', '\n'], " ")),
+        None => ("-\t-\t-".to_string(), String::new()),
     };
-    let (open, stale) = (told.open as u8, told.stale as u8);
-    format!("{branch}\t{open}\t{stale}\t{counts}\t{why}\n")
+    let last = (told.last).and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
+    let last = last.map_or("-".to_string(), |d| d.as_nanos().to_string());
+    let (open, stale, age) = (told.open as u8, told.stale as u8, told.age.as_secs());
+    format!("{branch}\t{open}\t{stale}\t{counts}\t{last}\t{why}\t{age}\n")
 }
 
 /// The workspaces in `report` (lines of `list_line`), by branch; lines it
@@ -541,8 +543,9 @@ pub fn parse_list(report: &str) -> HashMap<String, Told> {
             changed,
             deleted,
             ignored,
-            newest,
+            last,
             why,
+            age,
             ..,
         ] = fields[..]
         else {
@@ -556,23 +559,22 @@ pub fn parse_list(report: &str) -> HashMap<String, Told> {
         let counts = match (changed, why) {
             ("-", "") => None,
             ("-", why) => Some(Err(why.to_string())),
-            _ => Some(Ok(Counts {
-                changed: changed.parse().ok()?,
-                deleted: deleted.parse().ok()?,
-                ignored: ignored.parse().ok()?,
-                newest: match newest {
-                    "-" => None,
-                    nanos => {
-                        let nanos: u64 = nanos.parse().ok()?;
-                        Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(nanos))
-                    }
-                },
-            })),
+            _ => Some(Ok([
+                changed.parse().ok()?,
+                deleted.parse().ok()?,
+                ignored.parse().ok()?,
+            ])),
+        };
+        let last = match last {
+            "-" => None,
+            nanos => Some(SystemTime::UNIX_EPOCH + Duration::from_nanos(nanos.parse().ok()?)),
         };
         let told = Told {
             open: flag(open)?,
             counts,
+            last,
             stale: flag(stale)?,
+            age: Duration::from_secs(age.parse().ok()?),
         };
         Some((branch.to_string(), told))
     };
@@ -587,26 +589,27 @@ mod counts_tests {
     /// added later are ignored, a line it can't read is left out.
     #[test]
     fn list_round_trip() {
-        let at = SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(1_700_000_000_123);
+        let at = SystemTime::UNIX_EPOCH + Duration::from_nanos(1_700_000_000_123);
         let counted = Told {
             open: true,
-            counts: Some(Ok(Counts {
-                changed: 3,
-                deleted: 1,
-                ignored: 7,
-                newest: Some(at),
-            })),
+            counts: Some(Ok([3, 1, 7])),
+            last: Some(at),
             stale: true,
+            age: Duration::from_secs(42),
         };
         let not_yet = Told {
-            open: false,
+            open: true,
             counts: None,
+            last: Some(at),
             stale: false,
+            age: Duration::ZERO,
         };
         let cannot = Told {
             open: false,
             counts: Some(Err("objects missing here".to_string())),
+            last: None,
             stale: false,
+            age: Duration::from_secs(3),
         };
         let later = list_line("d", &counted).replace('\n', "\tnew field\n");
         let report = list_line("feature/a", &counted)
@@ -614,7 +617,7 @@ mod counts_tests {
             + &list_line("c", &cannot)
             + &later
             + "broken line\n"
-            + "e\t2\t0\t-\t-\t-\t-\t\n";
+            + "e\t2\t0\t-\t-\t-\t-\t\t0\n";
         let list = parse_list(&report);
         assert_eq!(list.len(), 4);
         assert_eq!(list["feature/a"], counted);

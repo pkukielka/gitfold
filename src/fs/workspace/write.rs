@@ -444,6 +444,7 @@ impl Workspace {
         }
         layers.markers.set(Kind::Opaque, &path, false)?;
         self.changed();
+        self.wrote();
         self.nodes.lock().orphan(parent, name);
         Ok(())
     }

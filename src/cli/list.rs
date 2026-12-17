@@ -487,7 +487,8 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
             // worked out here when asked, else none (`-`) and the time from
             // upper's entries.
             let told = (told.as_ref()).and_then(|t| t.get(&w.branch));
-            let stale = told.is_some_and(|t| t.stale);
+            let (stale, since, told_last) =
+                told.map_or((false, Duration::ZERO, None), |t| (t.stale, t.age, t.last));
             let told = told.and_then(|t| t.counts.as_ref());
             let worked_out = match (told, count_here) {
                 (Some(_), _) | (None, false) => None,
@@ -528,10 +529,10 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
                     row.counts = Some([s.changed.len(), s.deleted.len(), s.ignored]);
                     s.newest
                 }
-                (_, Some(Ok(t))) => {
-                    row.counts = Some([t.changed, t.deleted, t.ignored]);
+                (_, Some(Ok(counts))) => {
+                    row.counts = Some(*counts);
                     row.stale = stale;
-                    t.newest
+                    told_last
                 }
                 // The mounted gitfold can't count it (objects missing in a
                 // partial clone, an unreadable setting): why, said.
@@ -550,8 +551,14 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
                 }
             };
             if let Some(n) = row.counts {
-                // Changed since they were counted: about that many.
-                let about = if row.stale { "~" } else { "" };
+                // Changed since they were counted, and not about to be
+                // counted again (a workspace being written to would flicker):
+                // about that many.
+                let about = if row.stale && since >= STALE_SHOWN {
+                    "~"
+                } else {
+                    ""
+                };
                 counts = n.map(|n| format!("{n}{about}"));
             }
             let dir = TaskDir::with(&local, &common_dir, &w.branch);
@@ -672,19 +679,23 @@ impl JsonRow<'_> {
     }
 }
 
-/// How long `gitfold list` waits for the mounted gitfold's counts.
-const COUNTS_WAIT: Duration = Duration::from_secs(2);
+/// How long `gitfold list` waits for the mounted gitfold's answer.
+const LIST_WAIT: Duration = Duration::from_secs(2);
+
+/// How old counts out of date are before the table marks them (`~`): the
+/// mounted gitfold counts again within seconds of being asked.
+const STALE_SHOWN: Duration = Duration::from_secs(5);
 
 /// What the mounted gitfold tells of each workspace, if it does
-/// (`Request::List`: its counts as last worked out, if ever): not if it is
-/// too old to know the request, or doesn't answer within `COUNTS_WAIT`.
+/// (`Request::List`): not if it is too old to know the request, or doesn't
+/// answer within `LIST_WAIT`.
 fn daemon_list(common_dir: &Path) -> Option<HashMap<String, status::Told>> {
     let request = crate::daemon::control::Request::List;
-    match crate::daemon::control::request(common_dir, &request, Some(COUNTS_WAIT)) {
+    match crate::daemon::control::request(common_dir, &request, Some(LIST_WAIT)) {
         Ok(Some(report)) => Some(status::parse_list(&report)),
         Ok(None) => None,
         Err(e) => {
-            log::debug!("change counts from the mounted gitfold: {e:#}");
+            log::debug!("asking the mounted gitfold for its list: {e:#}");
             None
         }
     }

@@ -162,7 +162,8 @@ Then, per request (`fs/workspace/`):
 | `src/daemon/mod.rs` | mount point checks, unmount on SIGINT/SIGTERM/SIGHUP, fusermount |
 | `src/procs.rs` | processes using a mount (from `/proc`) |
 | `src/mount_table.rs` | the mount table: where a gitfold mount is (or a repository's), its source name (the repository) |
-| `src/daemon/control.rs` | the daemon's control socket (`remove`, `branch --with-changes`, `prewarm` and `track-reads` while mounted; stopping and resuming prewarm for `unmount`; its version) |
+| `src/daemon/control.rs` | the daemon's control socket (`remove`, `branch --with-changes`, `prewarm`, `track-reads` and `list` while mounted; stopping and resuming prewarm for `unmount`; its version) |
+| `src/daemon/counts.rs` | what `gitfold list` shows of each workspace, kept by the daemon: its change counts, counted again in the background once it changed, and when it last changed |
 | `src/daemon/serve.rs` | the daemon in the foreground: mounting with FUSE, the control requests it answers, until unmounted |
 | `src/daemon/follow.rs` | following without an agent: the tree walked every second, `parent B --update --auto` run as a child process |
 | `src/daemon/commit_graph.rs` | the repository's commit-graph kept current by `git commit-graph write`, in the background |

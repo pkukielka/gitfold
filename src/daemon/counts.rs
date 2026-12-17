@@ -1,21 +1,25 @@
 //! What `gitfold list` shows of each workspace, kept by the daemon and told
-//! at once (`Request::List`): whether it is open, and its change counts as
-//! last worked out. A workspace's count loads its base's tree, seconds on a
-//! large repository the first time (the daemon keeps it), and lists its
-//! upper, so `list` never waits on it: one pass at a time works them out in
-//! the background, at most every `EVERY`, started by a `list` that found one
-//! missing or out of date.
+//! at once (`Request::List`): whether it is open, when it last changed, and
+//! its change counts as last worked out. A workspace's count loads its
+//! base's tree, seconds on a large repository the first time (the daemon
+//! keeps it), and lists its upper, so `list` never waits on it: one pass at a
+//! time works them out in the background, at most every `EVERY`, started by
+//! a `list` that found one missing or out of date.
 //!
 //! Counts are kept for good, with what tells whether they still hold (`Key`):
 //! only the mount changes a workspace while mounted, and it counts each change
 //! (`Workspace::writes`); one not open doesn't change at all. So a pass counts
 //! again only the workspaces that changed, and `list` is told which counts are
-//! out of date (`stale`), not just old.
+//! from before a change (`stale`), not just old. What the key doesn't see
+//! (ignore files outside the workspace) is bounded by `AGAIN`.
+//!
+//! When an open workspace last changed is told exactly, whatever its counts'
+//! age (`Workspace::last_write`): an agent at work never looks stalled.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use log::warn;
 use parking_lot::Mutex;
@@ -29,10 +33,11 @@ use crate::store::Store;
 /// every second costs one pass every few seconds, not one each.
 const EVERY: Duration = Duration::from_secs(3);
 
-/// Counts this recent aren't told as out of date: those of a workspace
-/// being written to always are, and a `list` polled gets them counted again
-/// this often anyway.
-const RECENT: Duration = Duration::from_secs(5);
+/// Counts older than this are worked out again by the next pass whatever
+/// their key says (told as they are until then, and not as stale): what the
+/// key doesn't see changed, and what kept a workspace from being counted,
+/// may be different by now.
+const AGAIN: Duration = Duration::from_secs(30);
 
 /// What a workspace's counts hold for: its count of writes (`None`: not
 /// open), and its stored base as written (a removal's check moves the base of
@@ -65,10 +70,9 @@ struct Counted {
 }
 
 impl Counted {
-    /// Whether its counts hold for `key`: not if it couldn't be counted
-    /// (tried again each pass: what was missing may be here by then).
+    /// Whether a pass leaves its counts as they are.
     fn holds(&self, key: &Key) -> bool {
-        self.key == *key && self.counts.is_ok()
+        self.key == *key && self.at.elapsed() < AGAIN
     }
 }
 
@@ -86,10 +90,13 @@ impl Counter {
         })
     }
 
-    fn key(&self, workspace: &Stored) -> Key {
-        let writes = (self.workspaces.get_open(&workspace.branch)).map(|ws| ws.writes());
+    /// What the counts of `workspace` hold for now, and when a request last
+    /// changed it, if it is open and one did.
+    fn key(&self, workspace: &Stored) -> (Key, Option<SystemTime>) {
+        let open = self.workspaces.get_open(&workspace.branch);
         let base = std::fs::read(workspace.state.dir.join(BASE)).unwrap_or_default();
-        (writes, base)
+        let key = (open.as_ref().map(|ws| ws.writes()), base);
+        (key, open.and_then(|ws| ws.last_write()))
     }
 
     /// Every stored workspace as `list` shows it (`status::list_line`s), at
@@ -97,17 +104,26 @@ impl Counter {
     /// more, none runs and the last ended `EVERY` ago.
     pub fn list(self: &Arc<Self>) -> anyhow::Result<String> {
         let workspaces = crate::state::list(&self.common_dir)?;
-        let keys: Vec<Key> = workspaces.iter().map(|w| self.key(w)).collect();
+        let keys: Vec<_> = workspaces.iter().map(|w| self.key(w)).collect();
         let mut state = self.state.lock();
+        // One removed while a pass counted it may have been kept since.
+        (state.counted).retain(|branch, _| workspaces.iter().any(|w| w.branch == *branch));
         let mut report = String::new();
         let mut to_count = false;
-        for (workspace, key) in workspaces.iter().zip(keys) {
+        for (workspace, (key, last_write)) in workspaces.iter().zip(keys) {
             let counted = state.counted.get(&workspace.branch);
             to_count |= !counted.is_some_and(|c| c.holds(&key));
+            let counts = counted.map(|c| match &c.counts {
+                Ok(c) => Ok([c.changed, c.deleted, c.ignored]),
+                Err(why) => Err(why.clone()),
+            });
+            let newest = counted.and_then(|c| c.counts.as_ref().ok()?.newest);
             let told = Told {
                 open: key.0.is_some(),
-                counts: counted.map(|c| c.counts.clone()),
-                stale: counted.is_some_and(|c| c.key != key && c.at.elapsed() >= RECENT),
+                counts,
+                last: newest.max(last_write),
+                stale: counted.is_some_and(|c| c.key != key),
+                age: counted.map_or(Duration::ZERO, |c| c.at.elapsed()),
             };
             report += &status::list_line(&workspace.branch, &told);
         }
@@ -125,6 +141,12 @@ impl Counter {
         Ok(report)
     }
 
+    /// Forgets the counts of `branch`, removed: a workspace made for it
+    /// again is another one, though its key may be the same.
+    pub fn forget(&self, branch: &str) {
+        self.state.lock().counted.remove(branch);
+    }
+
     /// One pass (`count`), done whatever happens in it: a panic counting one
     /// workspace (a bug) is logged, and the next pass tries again.
     fn pass(&self) {
@@ -137,7 +159,7 @@ impl Counter {
     }
 
     /// The counts of every workspace whose own don't hold, each kept as soon
-    /// as known; those of workspaces gone since forgotten.
+    /// as known (`list` forgets those of workspaces gone).
     fn count(&self) {
         let workspaces = match crate::state::list(&self.common_dir) {
             Ok(workspaces) => workspaces,
@@ -146,16 +168,10 @@ impl Counter {
                 return;
             }
         };
-        let branches: Vec<String> = workspaces.iter().map(|w| w.branch.clone()).collect();
         for workspace in workspaces {
-            let key = self.key(&workspace);
-            let counted = self
-                .state
-                .lock()
-                .counted
-                .get(&workspace.branch)
-                .map(|c| c.holds(&key));
-            if counted == Some(true) {
+            let (key, _) = self.key(&workspace);
+            let branch = &workspace.branch;
+            if (self.state.lock().counted.get(branch)).is_some_and(|c| c.holds(&key)) {
                 continue;
             }
             let counts =
@@ -167,6 +183,5 @@ impl Counter {
             };
             (self.state.lock().counted).insert(workspace.branch, counted);
         }
-        (self.state.lock().counted).retain(|branch, _| branches.contains(branch));
     }
 }
