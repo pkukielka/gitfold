@@ -112,6 +112,9 @@ R branch api; R branch develop
 R update-ref refs/remotes/origin/develop develop; R symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/develop
 check "R2: origin/HEAD -> origin/develop: develop is the root" says 2 "develop is the root of the tree" parent develop --set api
 check "R2: and local main is an ordinary branch (checked out here: not moved, exit 5)" says 5 "main is checked out in" parent main --set api
+# As `git symbolic-ref` follows it: through another symbolic ref.
+R symbolic-ref refs/remotes/origin/alias refs/remotes/origin/develop; R symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/alias
+check "R2: origin/HEAD -> a symbolic ref -> origin/develop: develop still" says 2 "develop is the root of the tree" parent develop --set api
 }
 
 parent_names() {

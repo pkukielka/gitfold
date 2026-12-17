@@ -126,8 +126,8 @@ impl Tree {
         Ok(Tree::of_config(&Local::read_checked(common_dir)?))
     }
 
-    /// The tree of the repository of `common_dir` (`git::init` done), its
-    /// config read as `local` (checked, as `read` does).
+    /// The tree of the repository `git::init` opened, its config read as
+    /// `local` (checked, as `read` does).
     pub fn of_config(local: &Local) -> Tree {
         let mut tree = Tree::of(local.parents(), git::root_branch(), git::branch_exists);
         for branch in tree.parents.keys() {

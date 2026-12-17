@@ -185,6 +185,14 @@ pub fn resolve(spec: &str) -> Result<Commit> {
     })
 }
 
+/// The best merge base of commits `a` and `b`, as `git merge-base` finds
+/// it, without a git process: for what is only shown (`gitfold list`) and
+/// the daemon's rounds. What decides where a branch moves asks git itself
+/// (`follow`).
+pub fn merge_base(a: ObjectId, b: ObjectId) -> Result<Option<ObjectId>> {
+    with_repo(|repo| Ok(repo.merge_base(a, b)?.map(|id| id.detach())))
+}
+
 /// The commit `id`, and its tree.
 pub fn commit(id: ObjectId) -> Result<Commit> {
     with_repo(|repo| {
@@ -343,12 +351,20 @@ pub fn default_compare_target(common_dir: &Path) -> Result<Option<String>> {
 /// `main` and `origin/main` are the same root. Not `default_compare_target`
 /// (see the note above).
 pub fn root_branch() -> Option<String> {
-    // What `git symbolic-ref -q` says, read here: `gitfold list` runs no git.
-    let head = with_repo(|repo| {
-        let head = repo.try_find_reference("refs/remotes/origin/HEAD").ok()??;
-        match head.target() {
-            gix::refs::TargetRef::Symbolic(name) => Some(name.as_bstr().to_string()),
+    // What `git symbolic-ref -q` says, read here: `gitfold list` reads the
+    // tree, and runs no git unless a branch is behind its parent.
+    // The ref at the end, as git says it; one that leads nowhere doesn't
+    // exist, which the candidates below must.
+    const HEAD: &str = "refs/remotes/origin/HEAD";
+    let head = with_repo(|repo| match repo.try_find_reference(HEAD) {
+        Ok(Some(head)) => match head.target() {
+            gix::refs::TargetRef::Symbolic(_) => followed(repo, HEAD),
             gix::refs::TargetRef::Object(_) => None,
+        },
+        Ok(None) => None,
+        Err(e) => {
+            log::warn!("{HEAD}, for the root of the tree of branches: {e}");
+            None
         }
     });
     let candidates = head.into_iter().chain(
