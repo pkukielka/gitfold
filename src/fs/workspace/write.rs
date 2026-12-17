@@ -160,7 +160,7 @@ impl Workspace {
         let file_id = match self.resolve_in(store, layers, path)? {
             Obj::Upper(_) => return Ok(false),
             Obj::LowerFile { file_id, .. } => file_id,
-            Obj::LowerDir => return self.ensure_upper_dir(path).map(|()| true),
+            Obj::LowerDir { .. } => return self.ensure_upper_dir(path).map(|()| true),
         };
         if !truncate && may_park() {
             return Err(would_block());

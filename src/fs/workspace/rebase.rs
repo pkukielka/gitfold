@@ -497,21 +497,27 @@ impl Workspace {
         layers.markers.sync()?;
         layers.times.save()?;
         let removed = self.remove_upper(&dropped);
-        self.prune_above(store, &layers, &dropped);
+        self.prune_above(store, &mut layers, &dropped);
+        // The directories' stamps: lost in a crash before this, they show a
+        // lower directory's constant time.
+        let saved = layers.times.save();
         self.changed();
         removed?;
+        saved?;
         Ok((dropped.len(), later))
     }
 
     /// Removes upper directory `dir` if it only repeats the base's: empty,
-    /// over a directory the base shows there (the view keeps it, with a lower
-    /// directory's times), not opaque (that one hides the base's entries) and
-    /// with the mode gitfold gives (a `chmod` stays). The directory it was in
-    /// keeps its mtime: nothing changed in the workspace (`gitfold list`'s
-    /// `last`). The caller holds `layers` exclusively:
+    /// over a directory the base shows there (the view keeps it), not opaque
+    /// (that one hides the base's entries) and with the mode gitfold gives (a
+    /// `chmod` stays). It keeps showing the times it had (`times`, for the
+    /// caller to save): with the constant time of a directory never changed,
+    /// a listing cached before it was changed would be trusted again. The
+    /// directory it was in keeps its mtime: nothing changed in the workspace
+    /// (`gitfold list`'s `last`). The caller holds `layers` exclusively:
     /// nothing is created in it meanwhile. Whether it did; the caller then
     /// calls `changed` (listings name it an upper one).
-    fn prune_upper_dir(&self, store: &Store, layers: &Layers, dir: &[u8]) -> bool {
+    fn prune_upper_dir(&self, store: &Store, layers: &mut Layers, dir: &[u8]) -> bool {
         if dir.is_empty() || !self.over_base_dir(store, layers, dir) {
             return false;
         }
@@ -519,16 +525,17 @@ impl Workspace {
             return false;
         }
         let upper = self.upper_path(dir);
-        let plain = |meta: fs::Metadata| meta.mode() & 0o7777 == DIR_MODE;
-        if !fs::symlink_metadata(&upper).is_ok_and(plain) {
-            return false;
-        }
+        let stamp = match fs::symlink_metadata(&upper) {
+            Ok(meta) if meta.mode() & 0o7777 == DIR_MODE => Seen::of(&meta).stamp,
+            _ => return false,
+        };
         let above = self.upper_path(parent(dir));
         let mtime = fs::symlink_metadata(&above).and_then(|meta| meta.modified());
         // A directory or not, empty or not, is `rmdir`'s to tell.
         if fs::remove_dir(&upper).is_err() {
             return false;
         }
+        layers.times.set(dir, Some(stamp));
         if let Ok(mtime) = mtime {
             let _ = set_times(&above, None, Some(mtime));
         }
@@ -554,7 +561,7 @@ impl Workspace {
     /// Removes the upper directories above the dropped files `paths` that
     /// are left empty (`prune_upper_dir`), each after those below it: one
     /// two of the files were in goes once both of theirs did.
-    fn prune_above(&self, store: &Store, layers: &Layers, paths: &[Vec<u8>]) {
+    fn prune_above(&self, store: &Store, layers: &mut Layers, paths: &[Vec<u8>]) {
         // In order, a directory comes before those below it.
         let dirs: BTreeSet<&[u8]> = paths.iter().flat_map(|path| ancestors(path)).collect();
         // Those something stays in: not tried (the lock is held).
@@ -584,12 +591,18 @@ impl Workspace {
             if self.removing.load(Ordering::Acquire) {
                 return false;
             }
-            let layers = self.exclusive();
+            let mut layers = self.exclusive();
             let n = (batch.iter())
-                .filter(|dir| self.prune_upper_dir(store, &layers, dir))
+                .filter(|dir| self.prune_upper_dir(store, &mut layers, dir))
                 .count();
             if n > 0 {
                 self.changed();
+                if let Err(e) = layers.times.save() {
+                    log::warn!(
+                        "workspace {}: saving the times of directories removed from upper: {e}",
+                        self.state.branch
+                    );
+                }
             }
             pruned += n;
         }
@@ -782,6 +795,7 @@ impl Workspace {
             }
             let path = join(dir, name);
             let stamp = layers.times.get(&path);
+            let mut stays_lower_dir = false;
             if layers.markers.whiteouts.contains(&path) {
                 layers.times.set(&path, None);
                 if n.is_none() {
@@ -825,6 +839,8 @@ impl Workspace {
                     }
                     // A lower directory: stays one, with its children kept as they show.
                     Some(o) => {
+                        // With the times it shows, if N has a directory too.
+                        stays_lower_dir = children(n).is_some();
                         if children(n).is_none() {
                             // N has no directory here: an upper one.
                             self.ensure_upper_dir(&path).map_err(|e| {
@@ -842,8 +858,11 @@ impl Workspace {
             }
             // Whatever the path shows from now on, it is not a stamped lower file
             // (step 2 stamps the files it drops again). Cleared only now, so a
-            // failed copy-up is retried with the time the file showed.
-            layers.times.set(&path, None);
+            // failed copy-up is retried with the time the file showed. A lower
+            // directory that stays one keeps its stamp (`prune_upper_dir`).
+            if !stays_lower_dir {
+                layers.times.set(&path, None);
+            }
         }
         Ok(())
     }

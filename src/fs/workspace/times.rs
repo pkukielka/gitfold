@@ -2,7 +2,9 @@
 //! cleanup drops an upper file because the base has the same content (see
 //! `rebase`), the file keeps showing the upper file's mtime and ctime, so the
 //! stat data git recorded in the index still matches and `git status` stays fast
-//! and quiet.
+//! and quiet. An upper directory removed once empty keeps showing its times
+//! the same way: it is the base's directory again, but not with the constant
+//! time it had before its names changed.
 //!
 //! Persisted in `times`: one record per path, `path NUL` followed by mtime and
 //! ctime as big-endian (i64 seconds, u32 nanoseconds); a later record of a
