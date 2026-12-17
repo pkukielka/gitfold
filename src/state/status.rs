@@ -527,7 +527,8 @@ pub struct Told {
     pub stale: bool,
     /// How long ago it was counted, to the second.
     pub age: Duration,
-    /// Its stored base when told (`base_as_written`).
+    /// Its stored base when told (`base_as_written`), which counts not
+    /// `stale` are of: for a reader later on (`parse_kept`).
     pub base: String,
 }
 
@@ -548,16 +549,27 @@ pub fn kept_file(common_dir: &Path) -> PathBuf {
 
 /// The first line of `kept_file` written as the gitfold that kept it
 /// unmounted: its lines are as things were left.
-pub const KEPT_CLEAN: &str = "clean";
+const KEPT_CLEAN: &str = "clean";
 /// The first line of one written while mounted: if nothing is mounted now,
 /// that gitfold died, and what changed after it wrote isn't known.
-pub const KEPT_MOUNTED: &str = "mounted";
+const KEPT_MOUNTED: &str = "mounted";
+
+/// The text of `kept_file`: `report` (`list_line`s), written as the gitfold
+/// unmounted (`clean`) or while it is mounted.
+pub fn kept_text(clean: bool, report: &str) -> String {
+    let left = match clean {
+        true => KEPT_CLEAN,
+        false => KEPT_MOUNTED,
+    };
+    format!("{left}\n{report}")
+}
 
 /// What `kept_file` (its text `kept`) says of each workspace, by branch,
 /// for `gitfold list` with nothing mounted; none if it isn't one this
-/// gitfold reads. Counts are marked stale unless they are known to hold: left by a
-/// gitfold that unmounted, not stale then, and of the base `base_now` gives
-/// for the branch.
+/// gitfold reads. Counts are marked stale unless they are known to hold:
+/// left by a gitfold that unmounted, not stale then, and of the base
+/// `base_now` gives for the branch. Each one's `open` and `age` are of when
+/// it was written: not to be read.
 pub fn parse_kept(kept: &str, base_now: impl Fn(&str) -> String) -> Option<HashMap<String, Told>> {
     let (left, lines) = kept.split_once('\n')?;
     let clean = match left {
@@ -568,8 +580,6 @@ pub fn parse_kept(kept: &str, base_now: impl Fn(&str) -> String) -> Option<HashM
     let mut kept = parse_list(lines);
     for (branch, told) in &mut kept {
         told.stale |= !clean || base_now(branch) != told.base;
-        // No one is counting them again: out of date however long ago.
-        told.age = Duration::MAX;
     }
     Some(kept)
 }
@@ -777,11 +787,10 @@ mod counts_tests {
             "gone" => String::new(),
             _ => "b1".to_string(),
         };
-        let stale = |left: &str| {
-            let kept = parse_kept(&format!("{left}\n{lines}"), base_now)?;
+        let stale = |text: String| {
+            let kept = parse_kept(&text, base_now)?;
             let mut stale: Vec<_> = kept.iter().filter(|(_, t)| t.stale).collect();
             stale.sort_by_key(|(branch, _)| branch.as_str());
-            assert!(stale.iter().all(|(_, t)| t.age == Duration::MAX));
             assert_eq!(kept["same"].counts, Some(Ok([2, 0, 0])));
             Some(
                 stale
@@ -791,12 +800,15 @@ mod counts_tests {
                     .join(" "),
             )
         };
-        assert_eq!(stale(KEPT_CLEAN).as_deref(), Some("changed gone moved old"));
         assert_eq!(
-            stale(KEPT_MOUNTED).as_deref(),
+            stale(kept_text(true, &lines)).as_deref(),
+            Some("changed gone moved old")
+        );
+        assert_eq!(
+            stale(kept_text(false, &lines)).as_deref(),
             Some("changed gone moved old same")
         );
-        assert_eq!(stale("another kind"), None);
+        assert_eq!(stale(format!("another kind\n{lines}")), None);
         assert!(parse_kept("", base_now).is_none());
     }
 }

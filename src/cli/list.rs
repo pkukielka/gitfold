@@ -646,7 +646,7 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
                     row.stale = stale;
                     told_last
                 }
-                // The mounted gitfold can't count it (objects missing in a
+                // The gitfold mounted, or last mounted, can't count it (objects missing in a
                 // partial clone, an unreadable setting): why, said.
                 (_, Some(Err(why))) => {
                     notes.push(format!(
@@ -656,6 +656,8 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
                 }
                 _ => {
                     uncounted = true;
+                    // If no one told when its files last changed, not
+                    // looked for here: a walk of its upper.
                     told_last
                 }
             };
@@ -664,7 +666,7 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
                 // gitfold no longer mounted), and not about to be counted
                 // again (a workspace being written to would flicker): about
                 // that many.
-                let about = if row.stale && since >= STALE_SHOWN {
+                let about = if row.stale && (!mounted || since >= STALE_SHOWN) {
                     "~"
                 } else {
                     ""

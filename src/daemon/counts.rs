@@ -109,9 +109,7 @@ impl Counter {
     /// own, `list` shows no counts rather than old ones as if they held.
     pub fn mounted(&self) {
         let kept = status::kept_file(&self.common_dir);
-        if let Err(e) = std::fs::remove_file(&kept)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
+        if let Err(e) = crate::fsutil::remove_if_exists(&kept) {
             warn!("removing {}: {e}", kept.display());
         }
     }
@@ -121,8 +119,8 @@ impl Counter {
         self.keep(true);
     }
 
-    /// Writes what `list` is told now to the kept file, marked as `left` in
-    /// order or not; nothing once it was left.
+    /// Writes what `list` is told now to the kept file, as the mount ends
+    /// (`leaving`) or while mounted; nothing once it was written leaving.
     fn keep(&self, leaving: bool) {
         let mut left = self.left.lock();
         if *left {
@@ -131,14 +129,17 @@ impl Counter {
         let kept = status::kept_file(&self.common_dir);
         let written = crate::state::list(&self.common_dir).and_then(|workspaces| {
             let (report, _) = self.told(&workspaces, &mut self.state.lock());
-            let how = match leaving {
-                true => status::KEPT_CLEAN,
-                false => status::KEPT_MOUNTED,
-            };
-            Ok(crate::fsutil::write_atomic(
-                &kept,
-                format!("{how}\n{report}").as_bytes(),
-            )?)
+            let report = status::kept_text(leaving, &report);
+            if leaving {
+                return Ok(crate::fsutil::write_atomic(&kept, report.as_bytes())?);
+            }
+            // Read only if this gitfold dies, as counts that may not hold:
+            // whole (renamed into place; one writer at a time, `left` held),
+            // but not synced, which would hold up the agents' own writes
+            // every pass. Lost to a power cut, `list` shows none.
+            let tmp = kept.with_extension("tmp");
+            std::fs::write(&tmp, report)?;
+            Ok(std::fs::rename(&tmp, &kept)?)
         });
         match written {
             Ok(()) => *left = leaving,

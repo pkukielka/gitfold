@@ -125,9 +125,7 @@ eq "  nothing to say about them" "" "$(cat "$T/list.err")"
 check "  --json: the same, not stale, no path" sh -c "'$BIN' -C '$REPO' list --json 2>/dev/null | grep -F '\"branch\":\"agent/one\"' | grep -F '\"stale\":false' | grep -qF '\"path\":null,\"parent\":null,\"follows\":null,\"creator\":null,\"base\":\"$(R rev-parse agent/one)\",\"changed\":2,\"deleted\":1,\"ignored\":0,'"
 # A base moved while unmounted: what was counted isn't the workspace any more.
 cp "$COMMON/gitfold/two/base" "$T/two.base"; R rev-parse main >"$COMMON/gitfold/two/base"
-out=$("$BIN" -C "$REPO" list 2>/dev/null)
-eq "  a base moved since: its counts marked, the others not" "0~ 0~ 0~|2 1 0" \
-    "$(row two <<<"$out" | cut -d' ' -f1-3)|$(row agent/one <<<"$out" | cut -d' ' -f1-3)"
+eq "  a base moved since: its counts marked, the others not" "0~ 0~ 0~|2 1 0" "$(of two)|$(of agent/one)"
 cp "$T/two.base" "$COMMON/gitfold/two/base"
 cp "$KEPT" "$T/kept"; rm "$KEPT"
 out=$("$BIN" -C "$REPO" list 2>"$T/list.err")
@@ -144,20 +142,19 @@ eq "  no longer in the help" "" "$("$BIN" list --help 2>&1 | grep -e '--counts '
 cp "$T/kept" "$KEPT"
 mount_fs
 check "mounted: what the last one left is gone" test ! -e "$KEPT"
-for _ in $(seq 100); do [ "$(of agent/one)" = "2 1 0" ] && [ -e "$KEPT" ] && break; sleep 0.1; done
+ls "$MNT/agent/one" >/dev/null                # open: shown
+check "  counted" until_counts "2 1 0"
+check "  and kept" sh -c "for _ in \$(seq 50); do test -e '$KEPT' && exit 0; sleep 0.1; done; exit 1"
 echo more >"$MNT/agent/one/more.txt"
 kill -9 $PID; wait $PID 2>/dev/null
 "$BIN" unmount "$MNT" >/dev/null 2>&1
-out=$("$BIN" -C "$REPO" list 2>/dev/null)
-eq "after a crash: the counts it last kept, all marked" "2~ 1~ 0~|0~ 0~ 0~" \
-    "$(row agent/one <<<"$out" | cut -d' ' -f1-3)|$(row two <<<"$out" | cut -d' ' -f1-3)"
+eq "after a crash: the counts it last kept, all marked" "2~ 1~ 0~|0~ 0~ 0~" "$(of agent/one)|$(of two)"
 check "  --json: stale" sh -c "'$BIN' -C '$REPO' list --json 2>/dev/null | grep -F '\"branch\":\"agent/one\"' | grep -F '\"changed\":2,' | grep -qF '\"stale\":true'"
 mount_fs; rm "$MNT/agent/one/more.txt"; unmount_fs
-eq "unmounted before anything was counted: none" "- - -" "$("$BIN" -C "$REPO" list 2>/dev/null | row agent/one | cut -d' ' -f1-3)"
-out=$("$BIN" -C "$REPO" list --counts 2>/dev/null)
+eq "unmounted before anything was counted: none" "- - -" "$(of agent/one)"
 eq "changes unmounted: the same" "$EXPECT" "$("$BIN" -C "$REPO" changes agent/one 2>&1)"
 check "  --json: none open" sh -c "'$BIN' -C '$REPO' list --json 2>/dev/null | grep -F '\"branch\":\"agent/one\"' | grep -qF '\"open\":false'"
-eq "  not marked for it: nothing is mounted" "" "$(grep 'not open' <<<"$out")"
+eq "  not marked for it: nothing is mounted" "" "$("$BIN" -C "$REPO" list 2>/dev/null | grep 'not open')"
 # Mounted: only the open ones by default; all with -a, and in --json.
 mount_fs
 ls "$MNT/agent/one" >/dev/null
