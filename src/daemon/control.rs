@@ -14,6 +14,7 @@
 //! refusal, then `refusal: <kind>` on a last line; `incomplete`, the one kind
 //! that isn't a refusal, for an `error` whose message says what was done).
 
+use parking_lot::Mutex;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
@@ -23,7 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::refusal::Refusal;
 use anyhow::{Context, Result, bail};
@@ -62,9 +63,14 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// descriptor): the next is told the daemon is busy.
 const QUEUED: usize = 256;
 
-/// How many requests are read, or answered on threads of their own, at
-/// once at most: the next is told the daemon is busy.
-const THREADS: usize = 64;
+/// How many requests are being read at once at most (each on a thread of
+/// its own, for as long as its client takes to send it): the next is told
+/// the daemon is busy.
+const READING: usize = 64;
+
+/// The longest request read (`record-reads` names many paths; none comes
+/// near).
+const MAX_REQUEST: usize = 64 << 20;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Request {
@@ -247,24 +253,19 @@ pub fn serve(
         .name("control queue".into())
         .spawn(move || {
             for (mut stream, request) in queued {
-                // A panic answering one (a bug) leaves the next their answers.
-                let answer = || worker(request);
-                let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(answer));
-                let answer = answer.unwrap_or_else(|_| {
-                    warn!("control socket: answering a request panicked (see above)");
-                    Err(anyhow::anyhow!("the gitfold daemon failed (see its log)"))
-                });
-                reply(&mut stream, answer);
+                reply(&mut stream, guarded(&*worker, request));
             }
         })?;
     thread::Builder::new()
         .name("control".into())
         .spawn(move || {
             // The loop only accepts: each request is read on a thread of its
-            // own, so a client slow to send holds up no other.
+            // own, so a client slow to send holds up no other. With
+            // `READING` being read, or no thread to be had, it reads one
+            // itself, as it did them all once.
             let reading = Arc::new(AtomicUsize::new(0));
             for stream in listener.incoming() {
-                let Ok(mut stream) = stream else {
+                let Ok(stream) = stream else {
                     // Out of file descriptors, say: don't spin.
                     thread::sleep(Duration::from_millis(100));
                     continue;
@@ -273,47 +274,76 @@ pub fn serve(
                     warn!("control socket: refused a connection from another user");
                     continue;
                 }
-                if reading.fetch_add(1, Ordering::Relaxed) >= THREADS {
-                    reading.fetch_sub(1, Ordering::Relaxed);
-                    reply(&mut stream, Err(busy()));
+                let Some(slot) = Slot::take(&reading) else {
+                    answer(stream, None, &handle, &in_turn);
                     continue;
-                }
-                let (handle, in_turn, reading) = (handle.clone(), in_turn.clone(), reading.clone());
+                };
+                // Taken by the thread, or back here if there is none.
+                let client = Arc::new(Mutex::new(Some((stream, slot))));
+                let (theirs, handle_, in_turn_) = (client.clone(), handle.clone(), in_turn.clone());
                 let spawned =
                     thread::Builder::new()
                         .name("control request".into())
                         .spawn(move || {
-                            // Counted down however it ends (a panic answering
-                            // is a bug, logged where it happened).
-                            let answer = || answer(stream, &*handle, &in_turn);
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(answer));
-                            reading.fetch_sub(1, Ordering::Relaxed);
+                            if let Some((stream, slot)) = theirs.lock().take() {
+                                answer(stream, Some(slot), &handle_, &in_turn_);
+                            }
                         });
                 if let Err(e) = spawned {
                     warn!("control socket: no thread for a request: {e}");
+                    if let Some((stream, _slot)) = client.lock().take() {
+                        answer(stream, None, &handle, &in_turn);
+                    }
                 }
             }
         })?;
     Ok(())
 }
 
-/// Reads the request on `stream` and answers it with `handle`: here, if it
-/// is answered on a thread of its own (`Request::own_thread`: this one, so
-/// the requests that must not wait don't wait behind it), else in its turn
-/// (`in_turn`).
+/// One of the `READING` requests read on threads of their own at once,
+/// until dropped.
+struct Slot(Arc<AtomicUsize>);
+
+impl Slot {
+    fn take(reading: &Arc<AtomicUsize>) -> Option<Slot> {
+        let slot = Slot(reading.clone());
+        // Counted first: dropped, it counts down again.
+        (reading.fetch_add(1, Ordering::Relaxed) < READING).then_some(slot)
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Reads the request on `stream` (holding `slot` meanwhile) and answers it
+/// with `handle`: here, if it is answered on a thread of its own
+/// (`Request::own_thread`) and this is one (`slot` given), so the requests
+/// that must not wait don't wait behind it; else in its turn (`in_turn`).
 fn answer(
     mut stream: UnixStream,
-    handle: &(impl Fn(Request) -> Result<String> + ?Sized),
+    slot: Option<Slot>,
+    handle: &Arc<impl Fn(Request) -> Result<String> + Send + Sync + 'static>,
     in_turn: &SyncSender<(UnixStream, Request)>,
 ) {
-    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
-    let mut bytes = Vec::new();
-    let request = match stream.read_to_end(&mut bytes) {
-        Ok(_) => Request::decode(&bytes),
-        Err(e) => Err(e.into()),
-    };
+    let on_own = slot.is_some();
+    let request = read(&mut stream).and_then(|bytes| Request::decode(&bytes));
+    drop(slot);
     match request {
-        Ok(request) if request.own_thread() => reply(&mut stream, handle(request)),
+        Ok(request) if request.own_thread() && on_own => {
+            reply(&mut stream, guarded(&**handle, request))
+        }
+        Ok(request) if request.own_thread() => {
+            let handle = handle.clone();
+            let spawned = thread::Builder::new()
+                .name("control request".into())
+                .spawn(move || reply(&mut stream, guarded(&*handle, request)));
+            if let Err(e) = spawned {
+                warn!("control socket: no thread for a request: {e}");
+            }
+        }
         Ok(request) => match in_turn.try_send((stream, request)) {
             Ok(()) => {}
             Err(TrySendError::Full((mut stream, _))) => reply(&mut stream, Err(busy())),
@@ -324,10 +354,40 @@ fn answer(
     }
 }
 
+/// The request a client sends on `stream`, all of it: given `READ_TIMEOUT`
+/// in all, and `MAX_REQUEST` bytes.
+fn read(stream: &mut UnixStream) -> Result<Vec<u8>> {
+    let until = Instant::now() + READ_TIMEOUT;
+    let (mut bytes, mut chunk) = (Vec::new(), [0; 8192]);
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() || bytes.len() > MAX_REQUEST {
+            bail!("a request not sent in time, or too long");
+        }
+        stream.set_read_timeout(Some(left))?;
+        match stream.read(&mut chunk) {
+            Ok(0) => return Ok(bytes),
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// The answer of `handle` to `request`; if it panics (a bug), that the
+/// daemon failed: the client is told, and the next requests are answered.
+fn guarded(handle: &impl Fn(Request) -> Result<String>, request: Request) -> Result<String> {
+    let answer = std::panic::AssertUnwindSafe(|| handle(request));
+    std::panic::catch_unwind(answer).unwrap_or_else(|_| {
+        warn!("control socket: answering a request panicked (see above)");
+        Err(anyhow::anyhow!("the gitfold daemon failed (see its log)"))
+    })
+}
+
 /// What a request the daemon has no room for is told: to try again
 /// (`remove --wait` does).
 fn busy() -> anyhow::Error {
-    Refusal::InUse.error("the gitfold daemon is busy (a removal under way?): try again")
+    Refusal::InUse.error("the gitfold daemon is busy: try again")
 }
 
 /// The user id of the process at the other end of `stream`.
