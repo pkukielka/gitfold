@@ -136,8 +136,9 @@ fake() { printf 'tmpw\t0\t0\t9\t9\t9\t-\t\t0\t%s\n' "$(cat "$COMMON/gitfold/two/
 fake; "$BIN" -C "$REPO" branch tmpw --with-changes --from two >/dev/null 2>&1
 eq "  a workspace made unmounted: no counts of one before it" "- - -|2 1 0" "$(of tmpw)|$(of agent/one)"
 fake; eq "    (as they would show)" "9 9 9" "$(of tmpw)"
-"$BIN" -C "$REPO" remove tmpw >/dev/null 2>&1; R branch -qD tmpw
-eq "  one removed unmounted: its counts dropped, the others kept" "0|2 1 0" "$(grep -c '^tmpw	' "$KEPT")|$(of agent/one)"
+check "  one removed unmounted" sh -c "'$BIN' -C '$REPO' remove tmpw >/dev/null 2>&1 && test ! -e '$COMMON/gitfold/tmpw'"
+R branch -qD tmpw
+eq "    its counts dropped, the others kept" "0|2 1 0" "$(grep -c '^tmpw	' "$KEPT")|$(of agent/one)"
 rm "$KEPT"
 out=$("$BIN" -C "$REPO" list 2>"$T/list.err")
 eq "none left: no counts (each base's tree would be loaded), the rest shown" "- - - yes" "$(row agent/one <<<"$out")"
