@@ -449,6 +449,7 @@ impl Workspace {
         let lower: Vec<_> = {
             let layers = self.shared();
             (paths.iter())
+                .filter(|path| self.inside_upper(path))
                 .filter_map(|path| match self.visible_lower(store, &layers, path) {
                     Some(Lower::File(file_id)) => Some((path, file_id)),
                     _ => None,
@@ -482,8 +483,9 @@ impl Workspace {
             let unchanged = matches!(
                 self.visible_lower(store, &layers, path),
                 Some(Lower::File(id)) if id == file_id
-            ) && fs::symlink_metadata(self.upper_path(path))
-                .is_ok_and(|meta| Seen::of(&meta) == seen);
+            ) && self.inside_upper(path)
+                && fs::symlink_metadata(self.upper_path(path))
+                    .is_ok_and(|meta| Seen::of(&meta) == seen);
             if unchanged {
                 layers.times.set(path, Some(seen.stamp));
                 dropped.push(path.clone());
@@ -513,9 +515,7 @@ impl Workspace {
         if dir.is_empty() || !self.over_base_dir(store, layers, dir) {
             return false;
         }
-        // Below a symlink that replaced a directory, the path leads out of
-        // upper.
-        if !ancestors(dir).all(|above| self.is_upper_dir(above)) {
+        if !self.inside_upper(dir) {
             return false;
         }
         let upper = self.upper_path(dir);
@@ -533,6 +533,14 @@ impl Workspace {
             let _ = set_times(&above, None, Some(mtime));
         }
         true
+    }
+
+    /// Whether every directory above `path` is a real one in upper. Below a
+    /// symlink that replaced a directory (the base's entries below it aren't
+    /// hidden by any marker), the path leads out of upper: to someone else's
+    /// file, which a drop would remove.
+    fn inside_upper(&self, path: &[u8]) -> bool {
+        ancestors(path).all(|above| self.is_upper_dir(above))
     }
 
     /// Whether the base shows a directory at `dir` that an upper directory

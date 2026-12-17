@@ -303,6 +303,18 @@ check "the others as before" test -f "$W/m/f.txt" -a -f "$W/p/q/r/f.txt" -a -d "
 rmdir "$W/k/own" "$W/many"; G checkout -q -- many
 check "clean" clean
 
+echo "== a directory replaced by a symlink: nothing dropped through it"
+# A file rewritten as the base has it waits to be dropped; its directory then
+# becomes a symlink to one outside, holding a file just like the base's.
+mkdir -p "$T/outside/r"; cp -p "$W/p/q/r/f.txt" "$T/outside/r/f.txt"
+echo 1 >"$W/p/q/r/f.txt"
+rm -r "$W/p/q"; ln -s "$T/outside" "$W/p/q"
+sleep 4                                    # a drop pass or two
+check "the file outside still there" test -f "$T/outside/r/f.txt"
+check "and its directory" test -d "$T/outside/r"
+rm "$W/p/q"; G checkout -q -- p
+check "clean" clean
+
 echo "== a large move: the workspace answers while identical files are dropped"
 R branch big
 BW=$MNT/big BS=$REPO/.git/gitfold/big

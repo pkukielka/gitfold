@@ -917,6 +917,9 @@ lock and drops those a `stat` under the exclusive lock shows unchanged since
 (files changed in the last second wait for a later pass: timestamps move in
 coarse ticks, so a write right after the hash could leave the `stat` as it
 was).
+Only a file whose directories are all real ones in upper is dropped: where a
+symlink replaced one, the path leads out of upper, to a file that isn't the
+workspace's to remove.
 A dropped file's directories go from upper with it once they are empty, and
 once per mount so do the empty ones left before, or by files removed in the
 workspace since: else upper keeps a skeleton of the tree that every walk of
