@@ -205,6 +205,22 @@ pub(crate) fn paused(
     }))
 }
 
+/// Why `name` (at `tip`) doesn't take the commits of its parent (at
+/// `onto`), in a few words (`paused`), if it lacks some: what `gitfold
+/// list` notes, asked of git only then.
+pub(crate) fn paused_few(
+    common_dir: &Path,
+    tree: &Tree,
+    name: &str,
+    tip: gix::ObjectId,
+    onto: gix::ObjectId,
+) -> Result<Option<String>> {
+    if !follow::behind(common_dir, onto, tip)? {
+        return Ok(None);
+    }
+    Ok(paused(common_dir, tree, name)?.map(|(few, _)| few))
+}
+
 /// Where `name` moves: its workspace, through the mount (mounted again
 /// where it last was if it isn't now and `again`: `mount::mount_or_again`),
 /// or `None` (no worktree has it). Refused checked out in another git

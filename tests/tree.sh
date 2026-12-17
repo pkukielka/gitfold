@@ -803,6 +803,20 @@ check "  not mounted again" fails mountpoint -q "$MNT"
 # split at two spaces or more (the indentation kept), and one row's.
 rows() { "$BIN" -C "$REPO" list 2>&1 | tail -n +2 | sed -E 's/([^ ]) {2,}/\1|/g'; }
 row() { rows | grep -E "^[ └─]*$1\|"; }
+# Mounted, the note of branch $1 is $2, kept by the mount: shown with no git
+# run (asked of git until the mount has it, within a walk or two).
+kept_note() {
+    local shown
+    mount_fs
+    for _ in $(seq 100); do
+        rm -f "$T/git.calls"
+        shown=$(PATH=$T/nogit:$PATH "$BIN" -C "$REPO" list -a 2>/dev/null | sed -E 's/([^ ]) {2,}/\1|/g' | grep -E "^[ └─]*$1\|" | awk -F'|' '{ print $NF }')
+        [ "$shown" = "$2" ] && [ ! -e "$T/git.calls" ] && break
+        sleep 0.1
+    done
+    eq "  mounted: the same, kept by the mount, no git run" "$2|" "$shown|$(cat "$T/git.calls" 2>/dev/null)"
+    unmount_fs
+}
 listed() {
 identity; on main f.txt base
 R branch api; "$BIN" -C "$REPO" branch ui --parent api >/dev/null
@@ -831,9 +845,11 @@ eq "  nor unmounted" "└─ ws on|" "$(PATH=$T/nogit:$PATH row ws | awk -F'|' '
 on api a.txt new; on ui a.txt mine
 "$BIN" -C "$REPO" parent ui --update --auto >/dev/null 2>&1
 eq "a conflict: noted" "(conflict on a.txt)" "$(row ui | awk -F'|' '{ print $NF }')"
+kept_note ui "(conflict on a.txt)"
 R branch -f ui ui~1; on ui u.txt mine; "$BIN" -C "$REPO" parent ui --update >/dev/null
 R remote add origin /nonexistent; R update-ref refs/remotes/origin/ui ui; on api b.txt more
 eq "pushed commits: noted" "(following paused: pushed)" "$(row ui | awk -F'|' '{ print $NF }')"
+kept_note ui "(following paused: pushed)"
 R update-ref -d refs/remotes/origin/ui; "$BIN" -C "$REPO" parent ui --update >/dev/null
 R merge -q --no-ff --no-edit api
 eq "its parent merged, not checked yet: nothing noted" "on" "$(row ui | awk -F'|' '{ print $NF }')"

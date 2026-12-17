@@ -65,6 +65,45 @@ pub fn is_ancestor(common_dir: &Path, a: ObjectId, b: ObjectId) -> Result<bool> 
     }
 }
 
+/// Whether the parent's tip `onto` has commits the branch at `tip` lacks.
+/// As `git merge-base --is-ancestor`, without a git process (`gitfold list`
+/// asks for every branch that follows one), nor a walk for a branch with no
+/// commits of its own. Git itself in a shallow repository: it stops at the
+/// commits history was cut at, also when they are here.
+pub fn behind(common_dir: &Path, onto: ObjectId, tip: ObjectId) -> Result<bool> {
+    if onto == tip {
+        return Ok(false);
+    }
+    if git::with_repo(|repo| repo.is_shallow())? {
+        return Ok(!is_ancestor(common_dir, onto, tip)?);
+    }
+    Ok(git::merge_base(onto, tip)? != Some(onto))
+}
+
+/// The remote `branch` is pushed to, as git chooses it (`pushRemote`,
+/// `remote.pushDefault`, its remote, `origin`), if it has a name.
+fn push_remote(branch: &str) -> Option<String> {
+    git::with_repo(
+        |repo| match repo.branch_remote_name(branch, gix::remote::Direction::Push) {
+            Some(name) => name.as_symbol().map(String::from),
+            // As git: origin.
+            None => Some("origin".to_string()),
+        },
+    )
+}
+
+/// What decides why `branch` (at `tip`) doesn't take the commits of its
+/// parent (at `onto`), in a line: both tips, the conflict recorded for it
+/// (`local`) and where its push remote has it. While it is the same, so is
+/// the answer (`cli::tree::paused`): the mounted gitfold keeps that with
+/// it, and `gitfold list` shows it without asking git again.
+pub fn pause_state(local: &Local, branch: &str, tip: ObjectId, onto: ObjectId) -> String {
+    let pushed = push_remote(branch).and_then(|r| rev(&format!("refs/remotes/{r}/{branch}")));
+    let pushed = pushed.map_or("-".to_string(), |id| id.to_string());
+    let state = format!("{tip} {onto} {pushed} {:?}", local.conflict(branch));
+    state.replace(['\t', '\n'], " ")
+}
+
 /// How many commits `git rev-list` lists for `args`.
 fn count(common_dir: &Path, args: &[&str]) -> Result<usize> {
     let out = cmd::output(common_dir, &[&["rev-list", "--count"], args].concat())?;
@@ -562,14 +601,7 @@ impl Plan {
     /// branch built on its own remote branch).
     pub fn pushed(&self, common_dir: &Path) -> Result<Option<Pushed>> {
         let branch = &self.branch;
-        let remote = git::with_repo(|repo| {
-            match repo.branch_remote_name(branch.as_str(), gix::remote::Direction::Push) {
-                Some(name) => name.as_symbol().map(String::from),
-                // As git: origin.
-                None => Some("origin".to_string()),
-            }
-        });
-        let Some(remote) = remote else {
+        let Some(remote) = push_remote(branch) else {
             return Ok(None);
         };
         let theirs = format!("refs/remotes/{remote}/{branch}");

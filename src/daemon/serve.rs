@@ -117,6 +117,9 @@ pub fn run(options: Options) -> Result<()> {
     let workspaces = fs.workspaces();
     let following = fs.workspaces();
     let counter = super::counts::Counter::new(common_dir.clone(), fs.store(), fs.workspaces());
+    // Why following is paused, kept by the thread that follows, told with the list.
+    let paused = std::sync::Arc::new(follow::Paused::default());
+    let told_paused = paused.clone();
     let mounted = mountpoint.clone();
     let session = fuser::Session::new(fs, &mountpoint, &config)?;
     super::serving(&mountpoint);
@@ -140,7 +143,7 @@ pub fn run(options: Options) -> Result<()> {
             }
         },
         Request::Version => Ok(crate::VERSION.to_string()),
-        Request::List => counter.list(),
+        Request::List => Ok(counter.list()? + &told_paused.report()),
         Request::ResumePrewarm => {
             prewarm::resume();
             log::info!("prewarm resumed: the unmount didn't go ahead");
@@ -159,7 +162,7 @@ pub fn run(options: Options) -> Result<()> {
         }
     })?;
     // Once mounted: a move runs git through the mount.
-    follow::spawn(common_dir.clone(), following);
+    follow::spawn(common_dir.clone(), following, paused);
     commit_graph::spawn(common_dir.clone());
     if let Some(name) = crate::fs::test_hang()
         && std::env::var_os("GITFOLD_TEST_HANG_SELF").is_some()

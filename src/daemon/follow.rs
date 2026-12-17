@@ -26,11 +26,13 @@ use std::time::{Duration, Instant};
 
 use gix::ObjectId;
 use log::{info, warn};
+use parking_lot::Mutex;
 
 use crate::fs::Workspaces;
 use crate::git;
 use crate::settings::Local;
 use crate::state::StateDir;
+use crate::state::status;
 use crate::tree::Tree;
 
 /// How often the tree is walked.
@@ -53,15 +55,75 @@ struct Seen {
     paused: String,
 }
 
+/// Why following is paused, by branch, as last worked out (`note`), for
+/// `gitfold list` to show without asking git (`Request::List`).
+#[derive(Default)]
+pub struct Paused(Mutex<HashMap<String, Kept>>);
+
+struct Kept {
+    /// What it is of (`follow::pause_state`).
+    state: String,
+    /// The note, if any; `None`: it couldn't be worked out.
+    note: Option<Option<String>>,
+}
+
+impl Paused {
+    /// A `status::paused_line` for each branch whose note is known.
+    pub fn report(&self) -> String {
+        let line = |(branch, kept): (&String, &Kept)| {
+            let note = kept.note.as_ref()?.as_deref();
+            Some(status::paused_line(branch, &kept.state, note))
+        };
+        self.0.lock().iter().filter_map(line).collect()
+    }
+}
+
+/// Works out why following is paused, into `paused`, for each branch that
+/// follows a parent and whose state (`follow::pause_state`) isn't the one
+/// its note is of: after the walk, so what the walk did (a branch moved, a
+/// conflict recorded) is seen. Git is asked only about a branch that lacks
+/// commits of its parent.
+fn note(common_dir: &Path, paused: &Paused) -> anyhow::Result<()> {
+    let local = Local::read_checked(common_dir)?;
+    if local.parents().is_empty() {
+        paused.0.lock().clear();
+        return Ok(());
+    }
+    let tree = Tree::of_config(&local);
+    let branches = tree.with_parents();
+    (paused.0.lock()).retain(|b, _| branches.contains(&b.as_str()));
+    for branch in branches {
+        let Some(parent) = tree.parent(branch).filter(|_| tree.follows(branch)) else {
+            paused.0.lock().remove(branch);
+            continue;
+        };
+        let (Ok(tip), Ok(onto)) = (git::branch_tip(branch), git::resolve(parent)) else {
+            paused.0.lock().remove(branch);
+            continue; // one of them gone: `list` notes that itself
+        };
+        let state = crate::follow::pause_state(&local, branch, tip.id, onto.id);
+        if (paused.0.lock().get(branch)).is_some_and(|kept| kept.state == state) {
+            continue;
+        }
+        // One that can't be worked out isn't told (`list` asks, and says
+        // what is wrong), nor tried again while its state is the same.
+        let note = crate::cli::tree::paused_few(common_dir, &tree, branch, tip.id, onto.id).ok();
+        let kept = Kept { state, note };
+        (paused.0.lock()).insert(branch.to_string(), kept);
+    }
+    Ok(())
+}
+
 /// Starts the thread following the branches of `common_dir`, mounted with
 /// `workspaces` open.
-pub fn spawn(common_dir: PathBuf, workspaces: Arc<Workspaces>) {
+pub fn spawn(common_dir: PathBuf, workspaces: Arc<Workspaces>, paused: Arc<Paused>) {
     let spawned = thread::Builder::new().name("follow".into()).spawn(move || {
         let mut seen = HashMap::new();
         let mut last_error = String::new();
         loop {
             thread::sleep(POLL);
-            match walk(&common_dir, &workspaces, &mut seen) {
+            let walked = walk(&common_dir, &workspaces, &mut seen);
+            match walked.and_then(|()| note(&common_dir, &paused)) {
                 Ok(()) => last_error.clear(),
                 Err(e) => {
                     let e = format!("{e:#}");
