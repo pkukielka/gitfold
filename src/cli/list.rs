@@ -492,6 +492,15 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
         None => (None, None),
     };
     let kept = kept.as_ref().map(|(kept, roots)| (kept, roots.as_str()));
+    // With nothing mounted, the counts the last mounted gitfold left, those
+    // that may not hold any more marked: no one here loads a tree for them.
+    let left = match mounted || count_here {
+        true => None,
+        false => (fs::read_to_string(status::kept_file(&common_dir)).ok()).and_then(|left| {
+            let base = |branch: &str| status::base_as_written(&StateDir::of(&common_dir, branch));
+            status::parse_kept(&left, base)
+        }),
+    };
     // Whether a workspace is open, if known: none is with nothing mounted.
     let open = |branch: &str| match mounted {
         true => Some(told.as_ref()?.get(branch)?.open),
@@ -580,9 +589,10 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
         };
         if let Some(w) = workspace {
             // Its counts and when it last changed: worked out here when
-            // asked, else the mounted gitfold's (`list` answers at once
-            // then), else none (`-`) and the time from upper's entries.
-            let told = (told.as_ref()).and_then(|t| t.get(&w.branch));
+            // asked, else the mounted gitfold's, or with nothing mounted
+            // those the last one left (`list` answers at once then), else
+            // none (`-`).
+            let told = (told.as_ref().or(left.as_ref())).and_then(|t| t.get(&w.branch));
             let (stale, since, told_last) =
                 told.map_or((false, Duration::ZERO, None), |t| (t.stale, t.age, t.last));
             let worked_out = count_here.then(|| status::status(&store, &w.state));
@@ -640,22 +650,20 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
                 // partial clone, an unreadable setting): why, said.
                 (_, Some(Err(why))) => {
                     notes.push(format!(
-                        "not counted: {why}; `--counts` fetches what's missing"
+                        "not counted: {why}; `--stat` fetches what's missing"
                     ));
                     told_last
                 }
                 _ => {
                     uncounted = true;
-                    match mounted {
-                        true => told_last,
-                        false => status::newest_in(&w.state.upper()),
-                    }
+                    told_last
                 }
             };
             if let Some(n) = row.counts {
-                // Changed since they were counted, and not about to be
-                // counted again (a workspace being written to would flicker):
-                // about that many.
+                // Changed since they were counted, or perhaps (left by a
+                // gitfold no longer mounted), and not about to be counted
+                // again (a workspace being written to would flicker): about
+                // that many.
                 let about = if row.stale && since >= STALE_SHOWN {
                     "~"
                 } else {
@@ -697,13 +705,13 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
     }
     if uncounted {
         eprintln!(
-            "gitfold: change counts `-`: {}; `gitfold list --counts` works them out here",
+            "gitfold: change counts `-`: {}; `gitfold list --stat` works them out here",
             match (mounted, told.is_some()) {
                 (true, true) => "the mounted gitfold is still counting them (run it again shortly)",
                 (true, false) =>
                     "the mounted gitfold didn't tell them (it is older than this gitfold: mount \
                      again; or busy)",
-                (false, _) => "not mounted",
+                (false, _) => "not mounted, and the gitfold last mounted left none",
             }
         );
     }
@@ -729,10 +737,11 @@ struct JsonRow<'a> {
     open: Option<bool>,
     /// Its base commit.
     base: Option<String>,
-    /// Changed, deleted, ignored; none if not known (`--counts`).
+    /// Changed, deleted, ignored; none if not known.
     counts: Option<[usize; 3]>,
-    /// The workspace changed since the mounted gitfold counted them: it is
-    /// counting again.
+    /// The workspace changed since the mounted gitfold counted them (it is
+    /// counting again), or may have: nothing is mounted, and what the last
+    /// one left isn't known to hold.
     stale: bool,
     /// Lines added and removed (`--stat`).
     lines: Option<(u32, u32)>,
@@ -961,14 +970,16 @@ fn tree_notes(
 /// The arguments of `gitfold list`.
 #[derive(clap::Args)]
 pub struct ListArgs {
-    /// Also the lines added and removed, in total (reads every changed
-    /// file and its base version; implies --counts).
+    /// Also the lines added and removed, in total, and the change counts
+    /// worked out here, not as the mounted gitfold tells them (it loads
+    /// each workspace's base tree and reads every changed file: seconds or
+    /// more on a large repository).
     #[arg(long)]
     pub stat: bool,
-    /// The change counts worked out here, where no mounted gitfold tells
-    /// them (it loads each workspace's base tree: seconds on a large
-    /// repository).
-    #[arg(long)]
+    /// The change counts worked out here. Still taken, no longer shown:
+    /// `list` has them from the mounted gitfold, or what it left, and
+    /// --stat works them out.
+    #[arg(long, hide = true)]
     pub counts: bool,
     /// One JSON object a line instead of the table, for tools: each branch
     /// with its parent and creator (the trees, both ways), workspace path,

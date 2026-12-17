@@ -62,6 +62,7 @@ Non-goals for now: macOS and Windows; applying checkout filters
            .git/gitfold/<id>/                workspace state: base, branch, markers, times, reads, agents/, told/, followed, upper/, tmp/
            .git/gitfold/.tasks/<id>/         task folders (kept after the workspace)
            .git/gitfold/.control             the daemon's control socket
+           .git/gitfold/.counts              what `gitfold list` was last told, for when nothing is mounted
            .git/gitfold/.views.git/          the views' private repository (objects, view and live-tree refs)
            .git/gitfold-moves/               temporary worktrees of branch moves (git rebase)
            refs/gitfold/<id>                 keeps the workspace base from git gc
@@ -163,7 +164,7 @@ Then, per request (`fs/workspace/`):
 | `src/procs.rs` | processes using a mount (from `/proc`) |
 | `src/mount_table.rs` | the mount table: where a gitfold mount is (or a repository's), its source name (the repository) |
 | `src/daemon/control.rs` | the daemon's control socket (`remove`, `branch --with-changes`, `prewarm`, `track-reads` and `list` while mounted; stopping and resuming prewarm for `unmount`; its version) |
-| `src/daemon/counts.rs` | what `gitfold list` shows of each workspace, kept by the daemon: its change counts, counted again in the background once it changed, and when it last changed |
+| `src/daemon/counts.rs` | what `gitfold list` shows of each workspace, kept by the daemon: its change counts, counted again in the background once it changed, and when it last changed; also written to `.git/gitfold/.counts` for `list` with nothing mounted |
 | `src/daemon/serve.rs` | the daemon in the foreground: mounting with FUSE, the control requests it answers, until unmounted |
 | `src/daemon/follow.rs` | following without an agent: the tree walked every second, `parent B --update --auto` run as a child process |
 | `src/daemon/pauses.rs` | why following is paused, per branch, kept by the daemon for `gitfold list`: worked out by `gitfold list --paused-notes` run as a child process, when `list` asks |

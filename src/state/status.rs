@@ -17,7 +17,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
@@ -527,15 +527,62 @@ pub struct Told {
     pub stale: bool,
     /// How long ago it was counted, to the second.
     pub age: Duration,
+    /// Its stored base when told (`base_as_written`).
+    pub base: String,
+}
+
+/// The stored base of the workspace in `state`, as written there (empty if
+/// it can't be read): what moves when the workspace is rebased or its
+/// changes dropped while it isn't open, so counts of another are out of date.
+pub fn base_as_written(state: &StateDir) -> String {
+    let base = fs::read(state.dir.join(super::BASE)).unwrap_or_default();
+    String::from_utf8_lossy(&base).trim().to_string()
+}
+
+/// The file the mounted gitfold keeps its list in for `gitfold list` to read
+/// with nothing mounted: a line saying how it was left, then `list_line`s.
+/// Dot-named: not a workspace's state.
+pub fn kept_file(common_dir: &Path) -> PathBuf {
+    super::state_root(common_dir).join(".counts")
+}
+
+/// The first line of `kept_file` written as the gitfold that kept it
+/// unmounted: its lines are as things were left.
+pub const KEPT_CLEAN: &str = "clean";
+/// The first line of one written while mounted: if nothing is mounted now,
+/// that gitfold died, and what changed after it wrote isn't known.
+pub const KEPT_MOUNTED: &str = "mounted";
+
+/// What `kept_file` (its text `kept`) says of each workspace, by branch,
+/// for `gitfold list` with nothing mounted; none if it isn't one this
+/// gitfold reads. Counts are marked stale unless they are known to hold: left by a
+/// gitfold that unmounted, not stale then, and of the base `base_now` gives
+/// for the branch.
+pub fn parse_kept(kept: &str, base_now: impl Fn(&str) -> String) -> Option<HashMap<String, Told>> {
+    let (left, lines) = kept.split_once('\n')?;
+    let clean = match left {
+        KEPT_CLEAN => true,
+        KEPT_MOUNTED => false,
+        _ => return None,
+    };
+    let mut kept = parse_list(lines);
+    for (branch, told) in &mut kept {
+        told.stale |= !clean || base_now(branch) != told.base;
+        // No one is counting them again: out of date however long ago.
+        told.age = Duration::MAX;
+    }
+    Some(kept)
 }
 
 /// A line of the answer to `Request::List`, a workspace's (branch names
 /// hold no tab or newline): `branch TAB open TAB stale TAB changed TAB
-/// deleted TAB ignored TAB last TAB why TAB age`, `open` and `stale` as `0`
-/// or `1`, the counts all `-` if there are none, `last` in nanoseconds since
-/// the epoch (`-` for none), `why` it can't be counted or empty, `age` in
-/// seconds. Fields may be added after these, and lines of other kinds, told
-/// by an empty first field (`paused_line`), which this one never has.
+/// deleted TAB ignored TAB last TAB why TAB age TAB base`, `open` and
+/// `stale` as `0` or `1`, the counts all `-` if there are none, `last` in
+/// nanoseconds since the epoch (`-` for none), `why` it can't be counted or
+/// empty, `age` in seconds, `base` as stored (not told by a gitfold older
+/// than the field: empty then). Fields may be added after these, and lines
+/// of other kinds, told by an empty first field (`paused_line`), which this
+/// one never has.
 pub fn list_line(branch: &str, told: &Told) -> String {
     let (counts, why) = match &told.counts {
         Some(Ok([changed, deleted, ignored])) => {
@@ -547,7 +594,8 @@ pub fn list_line(branch: &str, told: &Told) -> String {
     let last = (told.last).and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
     let last = last.map_or("-".to_string(), |d| d.as_nanos().to_string());
     let (open, stale, age) = (told.open as u8, told.stale as u8, told.age.as_secs());
-    format!("{branch}\t{open}\t{stale}\t{counts}\t{last}\t{why}\t{age}\n")
+    let base = told.base.replace(['\t', '\n'], " ");
+    format!("{branch}\t{open}\t{stale}\t{counts}\t{last}\t{why}\t{age}\t{base}\n")
 }
 
 /// The workspaces in `report` (lines of `list_line`), by branch; lines it
@@ -594,6 +642,7 @@ pub fn parse_list(report: &str) -> HashMap<String, Told> {
             last,
             stale: flag(stale)?,
             age: Duration::from_secs(age.parse().ok()?),
+            base: fields.get(9).copied().unwrap_or_default().to_string(),
         };
         Some((branch.to_string(), told))
     };
@@ -644,6 +693,7 @@ mod counts_tests {
             last: None,
             stale: false,
             age: Duration::ZERO,
+            base: String::new(),
         };
         let report = list_line("ui", &told)
             + &paused_line("ui", "a b - None", Some("conflict on a\tb.txt"))
@@ -671,6 +721,7 @@ mod counts_tests {
             last: Some(at),
             stale: true,
             age: Duration::from_secs(42),
+            base: "1f2e3d".to_string(),
         };
         let not_yet = Told {
             open: true,
@@ -678,6 +729,7 @@ mod counts_tests {
             last: Some(at),
             stale: false,
             age: Duration::ZERO,
+            base: "1f2e3d".to_string(),
         };
         let cannot = Told {
             open: false,
@@ -685,6 +737,7 @@ mod counts_tests {
             last: None,
             stale: false,
             age: Duration::from_secs(3),
+            base: String::new(),
         };
         let later = list_line("d", &counted).replace('\n', "\tnew field\n");
         let report = list_line("feature/a", &counted)
@@ -699,5 +752,51 @@ mod counts_tests {
         assert_eq!(list["b"], not_yet);
         assert_eq!(list["c"], cannot);
         assert_eq!(list["d"], counted);
+    }
+
+    /// What the mounted gitfold left for `list` with nothing mounted holds
+    /// only if it unmounted, they weren't stale then, and the base is the
+    /// same; a line an older gitfold wrote before, or a file of another
+    /// kind, tells nothing for sure.
+    #[test]
+    fn kept_counts_hold_only_as_left() {
+        let told = |stale, base: &str| Told {
+            open: false,
+            counts: Some(Ok([2, 0, 0])),
+            last: None,
+            stale,
+            age: Duration::from_secs(1),
+            base: base.to_string(),
+        };
+        let lines = list_line("same", &told(false, "b1"))
+            + &list_line("moved", &told(false, "b2"))
+            + &list_line("changed", &told(true, "b1"))
+            + &list_line("gone", &told(false, "b1"))
+            + "old\t0\t0\t2\t0\t0\t-\t\t1\n";
+        let base_now = |branch: &str| match branch {
+            "gone" => String::new(),
+            _ => "b1".to_string(),
+        };
+        let stale = |left: &str| {
+            let kept = parse_kept(&format!("{left}\n{lines}"), base_now)?;
+            let mut stale: Vec<_> = kept.iter().filter(|(_, t)| t.stale).collect();
+            stale.sort_by_key(|(branch, _)| branch.as_str());
+            assert!(stale.iter().all(|(_, t)| t.age == Duration::MAX));
+            assert_eq!(kept["same"].counts, Some(Ok([2, 0, 0])));
+            Some(
+                stale
+                    .iter()
+                    .map(|(b, _)| b.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
+        };
+        assert_eq!(stale(KEPT_CLEAN).as_deref(), Some("changed gone moved old"));
+        assert_eq!(
+            stale(KEPT_MOUNTED).as_deref(),
+            Some("changed gone moved old same")
+        );
+        assert_eq!(stale("another kind"), None);
+        assert!(parse_kept("", base_now).is_none());
     }
 }

@@ -15,6 +15,12 @@
 //!
 //! When an open workspace last changed is told exactly, whatever its counts'
 //! age (`Workspace::last_write`): an agent at work never looks stalled.
+//!
+//! What it tells is also kept in a file (`status::kept_file`) for `list` to
+//! read with nothing mounted, when no one can count for it: written after
+//! each pass, and once more, marked as left in order, when the mount ends.
+//! One not marked so is of a gitfold that died: its counts may all be out of
+//! date, and `list` shows them as such.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -25,8 +31,8 @@ use log::warn;
 use parking_lot::Mutex;
 
 use crate::fs::Workspaces;
+use crate::state::Stored;
 use crate::state::status::{self, Told};
-use crate::state::{BASE, Stored};
 use crate::store::Store;
 
 /// A pass starts no sooner than this after the last one ended: `list` polled
@@ -42,13 +48,16 @@ const AGAIN: Duration = Duration::from_secs(30);
 /// What a workspace's counts hold for: its count of writes (0 if not open:
 /// one only entered since hasn't changed), and its stored base as written (a
 /// removal's check moves the base of one not open).
-type Key = (u64, Vec<u8>);
+type Key = (u64, String);
 
 pub struct Counter {
     common_dir: PathBuf,
     store: Arc<Store>,
     workspaces: Arc<Workspaces>,
     state: Mutex<State>,
+    /// Held while the kept file is written; whether it was left for good
+    /// (`leave`): a pass ending after that doesn't write over it.
+    left: Mutex<bool>,
 }
 
 #[derive(Default)]
@@ -91,14 +100,57 @@ impl Counter {
             store,
             workspaces,
             state: Mutex::default(),
+            left: Mutex::default(),
         })
+    }
+
+    /// Mounted: what the last gitfold kept for `list` is no longer how
+    /// things are left, so it goes. If this one dies before it writes its
+    /// own, `list` shows no counts rather than old ones as if they held.
+    pub fn mounted(&self) {
+        let kept = status::kept_file(&self.common_dir);
+        if let Err(e) = std::fs::remove_file(&kept)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!("removing {}: {e}", kept.display());
+        }
+    }
+
+    /// The mount ended: keeps what `list` is told now, as left in order.
+    pub fn leave(&self) {
+        self.keep(true);
+    }
+
+    /// Writes what `list` is told now to the kept file, marked as `left` in
+    /// order or not; nothing once it was left.
+    fn keep(&self, leaving: bool) {
+        let mut left = self.left.lock();
+        if *left {
+            return;
+        }
+        let kept = status::kept_file(&self.common_dir);
+        let written = crate::state::list(&self.common_dir).and_then(|workspaces| {
+            let (report, _) = self.told(&workspaces, &mut self.state.lock());
+            let how = match leaving {
+                true => status::KEPT_CLEAN,
+                false => status::KEPT_MOUNTED,
+            };
+            Ok(crate::fsutil::write_atomic(
+                &kept,
+                format!("{how}\n{report}").as_bytes(),
+            )?)
+        });
+        match written {
+            Ok(()) => *left = leaving,
+            Err(e) => warn!("keeping the counts for gitfold list unmounted: {e:#}"),
+        }
     }
 
     /// What the counts of `workspace` hold for now, and if it is open, when
     /// a request last changed it, if one did.
     fn key(&self, workspace: &Stored) -> (Key, Option<Option<SystemTime>>) {
         let open = self.workspaces.get_open(&workspace.branch);
-        let base = std::fs::read(workspace.state.dir.join(BASE)).unwrap_or_default();
+        let base = status::base_as_written(&workspace.state);
         let key = (open.as_ref().map_or(0, |ws| ws.writes()), base);
         (key, open.map(|ws| ws.last_write()))
     }
@@ -109,25 +161,7 @@ impl Counter {
     pub fn list(self: &Arc<Self>) -> anyhow::Result<String> {
         let workspaces = crate::state::list(&self.common_dir)?;
         let mut state = self.state.lock();
-        // One removed while a pass counted it may have been kept since.
-        (state.counted).retain(|branch, _| workspaces.iter().any(|w| w.branch == *branch));
-        let mut report = String::new();
-        let mut to_count = false;
-        for workspace in &workspaces {
-            // Read with `state` held: counts a pass keeps from here on are
-            // not of an older key than this one.
-            let (key, open) = self.key(workspace);
-            let counted = state.counted.get(&workspace.branch);
-            to_count |= !counted.is_some_and(|c| c.holds(&key));
-            let told = Told {
-                open: open.is_some(),
-                counts: counted.map(|c| c.counts.clone()),
-                last: counted.and_then(|c| c.newest).max(open.flatten()),
-                stale: counted.is_some_and(|c| c.key != key),
-                age: counted.map_or(Duration::ZERO, |c| c.at.elapsed()),
-            };
-            report += &status::list_line(&workspace.branch, &told);
-        }
+        let (report, to_count) = self.told(&workspaces, &mut state);
         if to_count && !state.counting && state.ended.is_none_or(|at| at.elapsed() >= EVERY) {
             state.counting = true;
             let counter = Arc::clone(self);
@@ -142,6 +176,33 @@ impl Counter {
         Ok(report)
     }
 
+    /// What `list` is told of `workspaces`, those stored (`state` forgetting
+    /// the others), and whether the counts of one are missing or don't hold
+    /// any more.
+    fn told(&self, workspaces: &[Stored], state: &mut State) -> (String, bool) {
+        // One removed while a pass counted it may have been kept since.
+        (state.counted).retain(|branch, _| workspaces.iter().any(|w| w.branch == *branch));
+        let mut report = String::new();
+        let mut to_count = false;
+        for workspace in workspaces {
+            // Read with `state` held: counts a pass keeps from here on are
+            // not of an older key than this one.
+            let (key, open) = self.key(workspace);
+            let counted = state.counted.get(&workspace.branch);
+            to_count |= !counted.is_some_and(|c| c.holds(&key));
+            let told = Told {
+                open: open.is_some(),
+                counts: counted.map(|c| c.counts.clone()),
+                last: counted.and_then(|c| c.newest).max(open.flatten()),
+                stale: counted.is_some_and(|c| c.key != key),
+                age: counted.map_or(Duration::ZERO, |c| c.at.elapsed()),
+                base: key.1,
+            };
+            report += &status::list_line(&workspace.branch, &told);
+        }
+        (report, to_count)
+    }
+
     /// Forgets the counts of `branch`, removed: a workspace made for it
     /// again is another one, though its key may be the same.
     pub fn forget(&self, branch: &str) {
@@ -150,10 +211,15 @@ impl Counter {
         state.removals += 1;
     }
 
-    /// One pass (`count`), done whatever happens in it: a panic counting one
-    /// workspace (a bug) is logged, and the next pass tries again.
+    /// One pass (`count`, and what it found kept for `list` unmounted), done
+    /// whatever happens in it: a panic counting one workspace (a bug) is
+    /// logged, and the next pass tries again.
     fn pass(&self) {
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.count())).is_err() {
+        let pass = || {
+            self.count();
+            self.keep(false);
+        };
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(pass)).is_err() {
             warn!("counting changes for gitfold list: a pass failed (see above); retried");
         }
         let mut state = self.state.lock();
