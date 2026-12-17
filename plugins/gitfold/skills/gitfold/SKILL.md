@@ -329,7 +329,9 @@ changing a file: `gitfold changes -- <PATH>...` (one line per branch,
 - **Watching them:** `gitfold list` shows each workspace's changed, deleted and
   ignored file counts, and how long ago it last changed (a file or a commit):
   an agent idle for long stands out, and the tree of branches built on
-  branches. The mount keeps the counts and tells them at once (`-` for a
+  branches. Mounted, it shows the workspaces open (used since mounting)
+  and what they sit under; `-a` shows every one, as does `--json` (with
+  `open`). The mount keeps the counts and tells them at once (`-` for a
   moment after mounting, a `~` after counts from before the workspace's last
   change: run it again); unmounted they show `-` unless you add `--counts` (slow on a
   large repository). `--stat` adds line

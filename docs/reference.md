@@ -301,8 +301,12 @@ Watchers use inotify on the folder's directory, mounted or not.
 
 **Finish.** Push or merge the branch from anywhere, then remove the workspace
 with `gitfold remove <BRANCH>`, mounted or not (see
-[Cleaning up](#cleaning-up) for when it refuses). `gitfold list` shows
-how many files each workspace has changed and deleted, and how many ignored
+[Cleaning up](#cleaning-up) for when it refuses). `gitfold list` shows the
+workspaces open in the mount (used since it was mounted) and the branches
+they sit under, one of those not open itself with the note `not open`, and
+says on stderr how many workspaces it left out. `gitfold list -a` shows
+every stored workspace and the whole tree, as `list` does when nothing is
+mounted or the mount doesn't tell which are open. It shows how many files each workspace has changed and deleted, and how many ignored
 files (build output) it holds, how long ago it last changed (`last`: a file
 written, created or deleted, or a commit; a stalled agent stands out), with a
 note if its branch was deleted or its base is behind the branch tip (unmounted:
@@ -332,12 +336,14 @@ nests by who made each workspace instead: a Claude Code worktree made from a
 session in a workspace (a subagent's, with `isolation: worktree`) under that
 workspace, whatever it is built on (its notes say `built on api` when it is
 built on a branch other than its creator). `gitfold list --json` prints one
-JSON object a line instead, for tools: `branch`, `workspace` (whether it has
+JSON object a line instead, for tools, every workspace whether open or not: `branch`, `workspace` (whether it has
 one), `path` (when mounted), `parent` (a local branch's name, else the full
 ref, e.g. `refs/remotes/origin/main`) and `follows`, `creator`, `base` (the
 full id), `changed`, `deleted` and `ignored` (`null` when not counted), `last`
-(seconds since the epoch), `status` (what its agent says), `notes` and `stale`
-(the counts are from before the workspace's last change), with
+(seconds since the epoch), `status` (what its agent says), `notes`, `stale`
+(the counts are from before the workspace's last change) and `open` (whether
+it is open in the mount; `null` for a branch without a workspace, or when the
+mount doesn't tell), with
 `added` and `removed` under `--stat` and `error` for a workspace that can't be
 read; either tree can be built from `parent` or `creator` (`jq -r
 'select(.creator == "lead") | .branch'`). `gitfold changes
@@ -774,7 +780,7 @@ repository:
 1. With Claude Code, uninstall the plugin (`gitfold` or `gitfold-core`) in
    `/plugin` first, or its hooks will remount the repository the next time a
    worktree is made in it.
-2. Remove each workspace (`gitfold list` names them; commits stay; uncommitted
+2. Remove each workspace (`gitfold list -a` names them; commits stay; uncommitted
    changes need `--force`), unmount, and delete the snapshot registrations:
 
    ```
