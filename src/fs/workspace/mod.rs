@@ -155,6 +155,11 @@ pub struct Workspace {
     /// Bumped by every write or change through the mount (`touch`,
     /// `changed`): how the daemon tells it is idle (`daemon::follow`).
     writes: AtomicU64,
+    /// When a request last changed it, in nanoseconds since the epoch (0:
+    /// not since it was opened): what `gitfold list` shows as its last
+    /// change while its counts, and the time they hold, are out of date. Not
+    /// the mount's own changes (a base moved, files dropped).
+    last_write: AtomicU64,
     listings: Mutex<HashMap<u64, (u64, Arc<Listing>)>>,
     /// Being removed (`Workspaces::remove`): the sync thread leaves it alone.
     pub removing: AtomicBool,
@@ -339,6 +344,7 @@ impl Workspace {
             tmp,
             generation: AtomicU64::new(0),
             writes: AtomicU64::new(0),
+            last_write: AtomicU64::new(0),
             listings: Mutex::new(HashMap::new()),
             removing: AtomicBool::new(false),
             touched: Mutex::new(HashSet::new()),
@@ -383,6 +389,23 @@ impl Workspace {
     /// How many writes and changes were made in it (see `writes`).
     pub fn writes(&self) -> u64 {
         self.writes.load(Ordering::Relaxed)
+    }
+
+    /// When a request last changed it, if one did since it was opened.
+    pub fn last_write(&self) -> Option<std::time::SystemTime> {
+        match self.last_write.load(Ordering::Relaxed) {
+            0 => None,
+            nanos => {
+                Some(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(nanos))
+            }
+        }
+    }
+
+    /// A request changed it now (see `last_write`).
+    fn wrote(&self) {
+        let now = std::time::SystemTime::now().duration_since(std::time::SystemTime::UNIX_EPOCH);
+        let nanos = now.map_or(0, |d| d.as_nanos() as u64);
+        self.last_write.store(nanos, Ordering::Relaxed);
     }
 
     /// The base commit and its tree.
@@ -648,8 +671,16 @@ impl Workspace {
         self.listings.lock().clear();
     }
 
+    /// A change `touch` announced was made, or failed part way: counted
+    /// again, so that counts worked out in between (`daemon::counts`) don't
+    /// pass for current.
+    fn written(&self) {
+        self.writes.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn touch(&self, path: &[u8]) {
         self.writes.fetch_add(1, Ordering::Relaxed);
+        self.wrote();
         let mut touched = self.touched.lock();
         if !touched.contains(path) {
             touched.insert(path.to_vec());

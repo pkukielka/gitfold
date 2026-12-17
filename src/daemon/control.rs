@@ -55,6 +55,10 @@ const REFUSAL: &str = "\nrefusal: ";
 /// How long the daemon waits for a client to send its request.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How many requests wait their turn at most (each holds a connection, so a
+/// descriptor): the next is told the daemon is busy.
+const QUEUED: usize = 256;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Request {
     /// Remove workspace `name`, or snapshot `@<rev>`.
@@ -83,16 +87,18 @@ pub enum Request {
     /// read, in the open, tracked workspaces they are in, as Claude Code's
     /// hook reports them.
     RecordReads { paths: Vec<String> },
-    /// Every workspace's change counts, for `gitfold list`, as last worked
-    /// out (`daemon::counts`): answered at once.
-    Counts,
+    /// What the daemon has of every workspace for `gitfold list`
+    /// (`daemon::counts`). It replaced `counts`: an older `gitfold list` is
+    /// refused, and shows no counts.
+    List,
 }
 
 impl Request {
-    /// Whether answering may take long (copying or reading a workspace's
-    /// changes): such requests are answered on threads of their own.
-    fn is_long(&self) -> bool {
-        matches!(self, Request::Fork { .. })
+    /// Whether it is answered on a thread of its own: one that may take
+    /// long (copying or reading a workspace's changes), and one that must not
+    /// wait behind another (`gitfold list`, behind a removal).
+    fn own_thread(&self) -> bool {
+        matches!(self, Request::Fork { .. } | Request::List)
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -108,7 +114,7 @@ impl Request {
             Request::TrackReads { branch } => format!("track-reads\n{branch}\n"),
             Request::Fork { from, to } => format!("fork\n{from}\n{to}\n"),
             Request::Version => "version\n".to_string(),
-            Request::Counts => "counts\n".to_string(),
+            Request::List => "list\n".to_string(),
             // NUL-separated: a path may hold a newline.
             Request::RecordReads { paths } => format!("record-reads\n{}", paths.join("\0")),
         }
@@ -142,7 +148,7 @@ impl Request {
                 to: to.to_string(),
             }),
             ["version", ""] => Ok(Request::Version),
-            ["counts", ""] => Ok(Request::Counts),
+            ["list", ""] => Ok(Request::List),
             _ => bail!(UNKNOWN),
         }
     }
@@ -164,7 +170,7 @@ fn with_path<T>(
 /// Sends `request` to the daemon of `common_dir`: `Ok(None)` if no daemon
 /// listens, else its answer, or its refusal as the error. Waits at most
 /// `timeout` for the answer, if given (requests are answered one at a time,
-/// but for long ones: see `Request::is_long`).
+/// but for those on threads of their own: see `Request::own_thread`).
 pub fn request(
     common_dir: &Path,
     request: &Request,
@@ -217,14 +223,33 @@ pub fn bind(common_dir: &Path) -> Result<UnixListener> {
     listener.context("creating the control socket")
 }
 
-/// Answers requests on `listener` on a thread of its own, one at a time, with
-/// `handle`.
+/// Answers requests on `listener` with `handle`: one at a time, but for
+/// those answered on threads of their own (`Request::own_thread`).
 pub fn serve(
     listener: UnixListener,
     handle: impl Fn(Request) -> Result<String> + Send + Sync + 'static,
 ) -> Result<()> {
     let uid = unsafe { libc::getuid() };
     let handle = std::sync::Arc::new(handle);
+    // The other requests, answered in turn on one thread: the loop below
+    // only reads and hands out, so `list` never waits behind a removal.
+    // Each waiting holds its connection open, so only so many wait.
+    let (in_turn, queued) = std::sync::mpsc::sync_channel::<(UnixStream, Request)>(QUEUED);
+    let worker = handle.clone();
+    thread::Builder::new()
+        .name("control queue".into())
+        .spawn(move || {
+            for (mut stream, request) in queued {
+                // A panic answering one (a bug) leaves the next their answers.
+                let answer = || worker(request);
+                let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(answer));
+                let answer = answer.unwrap_or_else(|_| {
+                    warn!("control socket: answering a request panicked (see above)");
+                    Err(anyhow::anyhow!("the gitfold daemon failed (see its log)"))
+                });
+                reply(&mut stream, answer);
+            }
+        })?;
     thread::Builder::new()
         .name("control".into())
         .spawn(move || {
@@ -247,7 +272,7 @@ pub fn serve(
                 match request {
                     // On a thread of its own, so the requests that must not
                     // wait (`stop-prewarm`) don't wait behind it.
-                    Ok(request) if request.is_long() => {
+                    Ok(request) if request.own_thread() => {
                         let handle = handle.clone();
                         let spawned = thread::Builder::new()
                             .name("control request".into())
@@ -256,7 +281,19 @@ pub fn serve(
                             warn!("control socket: no thread for a request: {e}");
                         }
                     }
-                    Ok(request) => reply(&mut stream, handle(request)),
+                    Ok(request) => {
+                        use std::sync::mpsc::TrySendError::{Disconnected, Full};
+                        match in_turn.try_send((stream, request)) {
+                            Ok(()) => {}
+                            Err(Full((mut stream, _))) => {
+                                let busy = "the gitfold daemon is busy (a removal under way?): \
+                                            try again";
+                                reply(&mut stream, Err(Refusal::InUse.error(busy)));
+                            }
+                            // No thread to answer: none given, as the client says.
+                            Err(Disconnected(_)) => {}
+                        }
+                    }
                     Err(e) => reply(&mut stream, Err(e)),
                 }
             }
@@ -311,6 +348,7 @@ mod tests {
             Request::StopPrewarm,
             Request::ResumePrewarm,
             Request::Version,
+            Request::List,
             Request::RecordReads { paths: vec![] },
         ];
         for n in names {

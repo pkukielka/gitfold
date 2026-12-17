@@ -116,7 +116,7 @@ pub fn run(options: Options) -> Result<()> {
     let removal = fs.removal();
     let workspaces = fs.workspaces();
     let following = fs.workspaces();
-    let counter = super::counts::Counter::new(common_dir.clone(), fs.store());
+    let counter = super::counts::Counter::new(common_dir.clone(), fs.store(), fs.workspaces());
     let mounted = mountpoint.clone();
     let session = fuser::Session::new(fs, &mountpoint, &config)?;
     super::serving(&mountpoint);
@@ -131,12 +131,16 @@ pub fn run(options: Options) -> Result<()> {
     control::serve(listener, move |request| match request {
         Request::Remove { name, force, check } => match check {
             true => removal.check(&name, force),
-            false => removal
-                .remove(&name, force)
-                .inspect(|done| log::info!("{done}")),
+            false => {
+                let removed = removal.remove(&name, force);
+                // Whatever came of it: one that failed part way may have
+                // deleted the workspace.
+                counter.forget(&name);
+                removed.inspect(|done| log::info!("{done}"))
+            }
         },
         Request::Version => Ok(crate::VERSION.to_string()),
-        Request::Counts => Ok(counter.report()),
+        Request::List => counter.list(),
         Request::ResumePrewarm => {
             prewarm::resume();
             log::info!("prewarm resumed: the unmount didn't go ahead");

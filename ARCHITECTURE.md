@@ -162,7 +162,8 @@ Then, per request (`fs/workspace/`):
 | `src/daemon/mod.rs` | mount point checks, unmount on SIGINT/SIGTERM/SIGHUP, fusermount |
 | `src/procs.rs` | processes using a mount (from `/proc`) |
 | `src/mount_table.rs` | the mount table: where a gitfold mount is (or a repository's), its source name (the repository) |
-| `src/daemon/control.rs` | the daemon's control socket (`remove`, `branch --with-changes`, `prewarm` and `track-reads` while mounted; stopping and resuming prewarm for `unmount`; its version) |
+| `src/daemon/control.rs` | the daemon's control socket (`remove`, `branch --with-changes`, `prewarm`, `track-reads` and `list` while mounted; stopping and resuming prewarm for `unmount`; its version) |
+| `src/daemon/counts.rs` | what `gitfold list` shows of each workspace, kept by the daemon: its change counts, counted again in the background once it changed, and when it last changed |
 | `src/daemon/serve.rs` | the daemon in the foreground: mounting with FUSE, the control requests it answers, until unmounted |
 | `src/daemon/follow.rs` | following without an agent: the tree walked every second, `parent B --update --auto` run as a child process |
 | `src/daemon/commit_graph.rs` | the repository's commit-graph kept current by `git commit-graph write`, in the background |
@@ -1475,8 +1476,10 @@ on the stored state can share:
   on the state directory itself (`cli::local_or_daemon`).
 - **Mounted:** it sends a control request; each feature has its own verb, so a
   daemon that doesn't know it refuses it ("older gitfold") instead of
-  guessing. Requests that may take long (`Request::is_long`) are answered on
-  threads of their own, so `stop-prewarm` never waits behind a copy.
+  guessing. Requests that may take long, and `list`, which must not wait
+  (`Request::own_thread`), are answered on threads of their own, the others
+  in turn on one: `stop-prewarm` never waits behind a copy, nor `list` behind
+  a removal.
 - **In the daemon:** the branches are marked busy (`Workspaces::mark_busy`)
   while `creating` is held only to decide, so other workspaces open as usual.
   Readers (a fork's source) share a mark; removals, checks and a fork's target

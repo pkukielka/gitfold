@@ -385,6 +385,7 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
         counts: count_here,
         by_creator,
         json,
+        all,
     } = args;
     // Worked out here (each base's tree loaded) only when asked.
     let count_here = count_here || stat;
@@ -411,11 +412,33 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
     let store = Store::default();
     let mount = (mount_table::mount_of(&common_dir).ok()).flatten();
     let mounted = mount.is_some();
-    // Else from the mounted gitfold, which holds the trees.
-    let told = match mounted && !count_here {
-        true => daemon_counts(&common_dir),
+    // What the mounted gitfold tells of each: whether it is open, and its
+    // counts, which it holds the trees for.
+    let told = match mounted {
+        true => daemon_list(&common_dir),
         false => None,
     };
+    // Whether a workspace is open, if known: none is with nothing mounted.
+    let open = |branch: &str| match mounted {
+        true => Some(told.as_ref()?.get(branch)?.open),
+        false => Some(false),
+    };
+    // Not open while others may be: what the table leaves out, or marks.
+    let not_open = |branch: &str| mounted && open(branch) == Some(false);
+    // The table: the open workspaces and what they sit under, unless all
+    // are asked for, or which are open isn't known (nothing mounted, or
+    // what is didn't tell: all show then).
+    let (rows, hidden) = match all || json || told.is_none() {
+        true => (rows, 0),
+        false => open_rows(rows, |branch| !not_open(branch)),
+    };
+    if hidden > 0 {
+        eprintln!("gitfold: {hidden} not open, not shown: `gitfold list -a` shows all");
+    }
+    if rows.is_empty() {
+        outln!("no open workspaces")?;
+        return Ok(());
+    }
     let mut uncounted = false;
     let lines = match stat {
         true => format!(" {:>8} {:>8}", "+lines", "-lines"),
@@ -482,14 +505,23 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
             ..JsonRow::default()
         };
         if let Some(w) = workspace {
-            // Its counts and when it last changed: the mounted gitfold's,
-            // else worked out here when asked, else none (`-`) and the time
-            // from upper's entries.
+            // Its counts and when it last changed: worked out here when
+            // asked, else the mounted gitfold's (`list` answers at once
+            // then), else none (`-`) and the time from upper's entries.
             let told = (told.as_ref()).and_then(|t| t.get(&w.branch));
-            let worked_out = match (told, count_here) {
-                (Some(_), _) | (None, false) => None,
-                (None, true) => Some(status::status(&store, &w.state)),
+            let (stale, since, told_last) =
+                told.map_or((false, Duration::ZERO, None), |t| (t.stale, t.age, t.last));
+            let worked_out = count_here.then(|| status::status(&store, &w.state));
+            let told = match count_here {
+                true => None,
+                false => told.and_then(|t| t.counts.as_ref()),
             };
+            // Said first, before what its base's note says.
+            row.open = open(&w.branch);
+            let not_open = not_open(&w.branch);
+            if not_open {
+                notes.insert(0, "not open".to_string());
+            }
             let base_id = match &worked_out {
                 Some(Ok(s)) => Ok(s.base),
                 Some(Err(e)) => Err(anyhow::anyhow!("{e:#}")),
@@ -525,9 +557,10 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
                     row.counts = Some([s.changed.len(), s.deleted.len(), s.ignored]);
                     s.newest
                 }
-                (_, Some(Ok(t))) => {
-                    row.counts = Some([t.changed, t.deleted, t.ignored]);
-                    t.newest
+                (_, Some(Ok(counts))) => {
+                    row.counts = Some(*counts);
+                    row.stale = stale;
+                    told_last
                 }
                 // The mounted gitfold can't count it (objects missing in a
                 // partial clone, an unreadable setting): why, said.
@@ -535,15 +568,26 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
                     notes.push(format!(
                         "not counted: {why}; `--counts` fetches what's missing"
                     ));
-                    newest_in(&w.state.upper())
+                    told_last
                 }
                 _ => {
                     uncounted = true;
-                    newest_in(&w.state.upper())
+                    match mounted {
+                        true => told_last,
+                        false => status::newest_in(&w.state.upper()),
+                    }
                 }
             };
             if let Some(n) = row.counts {
-                counts = n.map(|n| n.to_string());
+                // Changed since they were counted, and not about to be
+                // counted again (a workspace being written to would flicker):
+                // about that many.
+                let about = if row.stale && since >= STALE_SHOWN {
+                    "~"
+                } else {
+                    ""
+                };
+                counts = n.map(|n| format!("{n}{about}"));
             }
             let dir = TaskDir::with(&local, &common_dir, &w.branch);
             row.last = last_change(&w.state, newest, &dir);
@@ -553,7 +597,7 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
             base = base_id.to_hex_with_len(12).to_string();
             let note = base_note(&w.branch, &base_id, mounted);
             if !note.is_empty() {
-                notes.insert(0, note.to_string());
+                notes.insert(usize::from(not_open), note.to_string());
             }
         }
         if json {
@@ -582,7 +626,9 @@ pub fn list(repo: &Path, args: ListArgs) -> Result<()> {
             "gitfold: change counts `-`: {}; `gitfold list --counts` works them out here",
             match (mounted, told.is_some()) {
                 (true, true) => "the mounted gitfold is still counting them (run it again shortly)",
-                (true, false) => "the mounted gitfold didn't tell them (too old, or busy)",
+                (true, false) =>
+                    "the mounted gitfold didn't tell them (it is older than this gitfold: mount \
+                     again; or busy)",
                 (false, _) => "not mounted",
             }
         );
@@ -604,10 +650,16 @@ struct JsonRow<'a> {
     follows: Option<bool>,
     /// The branch of the workspace whose Claude Code session made it.
     creator: Option<&'a str>,
+    /// Its workspace is open in the mount; none if it has no workspace, or
+    /// the mounted gitfold didn't tell.
+    open: Option<bool>,
     /// Its base commit.
     base: Option<String>,
     /// Changed, deleted, ignored; none if not known (`--counts`).
     counts: Option<[usize; 3]>,
+    /// The workspace changed since the mounted gitfold counted them: it is
+    /// counting again.
+    stale: bool,
     /// Lines added and removed (`--stat`).
     lines: Option<(u32, u32)>,
     last: Option<SystemTime>,
@@ -623,6 +675,7 @@ impl JsonRow<'_> {
         use super::inbox::json_str;
         let string = |s: Option<&str>| s.map_or("null".to_string(), json_str);
         let number = |n: Option<usize>| n.map_or("null".to_string(), |n| n.to_string());
+        let flag = |b: Option<bool>| b.map_or("null".to_string(), |b| b.to_string());
         let counts = |i: usize| number(self.counts.map(|c| c[i]));
         let last = (self.last)
             .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
@@ -631,12 +684,12 @@ impl JsonRow<'_> {
         let mut out = format!(
             "{{\"branch\":{},\"workspace\":{},\"path\":{},\"parent\":{},\"follows\":{},\
              \"creator\":{},\"base\":{},\"changed\":{},\"deleted\":{},\"ignored\":{},\
-             \"last\":{},\"status\":{},\"notes\":[{}]",
+             \"last\":{},\"status\":{},\"notes\":[{}],\"stale\":{},\"open\":{}",
             json_str(self.branch),
             self.workspace,
             string(self.path.as_deref().and_then(Path::to_str)),
             string(self.parent),
-            self.follows.map_or("null".to_string(), |f| f.to_string()),
+            flag(self.follows),
             string(self.creator),
             string(self.base.as_deref()),
             counts(0),
@@ -644,7 +697,9 @@ impl JsonRow<'_> {
             counts(2),
             number(last),
             string(self.status.as_deref()),
-            notes.join(",")
+            notes.join(","),
+            self.stale,
+            flag(self.open),
         );
         if let Some((added, removed)) = self.lines {
             out += &format!(",\"added\":{added},\"removed\":{removed}");
@@ -657,40 +712,26 @@ impl JsonRow<'_> {
     }
 }
 
-/// How long `gitfold list` waits for the mounted gitfold's counts.
-const COUNTS_WAIT: Duration = Duration::from_secs(2);
+/// How long `gitfold list` waits for the mounted gitfold's answer.
+const LIST_WAIT: Duration = Duration::from_secs(2);
 
-/// The change counts the mounted gitfold tells, if it does (`Request::Counts`,
-/// as it last worked them out; a workspace not counted yet left out): not if
-/// it is too old to know the request, or doesn't answer within `COUNTS_WAIT`.
-fn daemon_counts(common_dir: &Path) -> Option<HashMap<String, Result<status::Counts, String>>> {
-    let request = crate::daemon::control::Request::Counts;
-    match crate::daemon::control::request(common_dir, &request, Some(COUNTS_WAIT)) {
-        Ok(Some(report)) => Some(status::parse_counts(&report)),
+/// How old counts out of date are before the table marks them (`~`): the
+/// mounted gitfold counts again within seconds of being asked.
+const STALE_SHOWN: Duration = Duration::from_secs(5);
+
+/// What the mounted gitfold tells of each workspace, if it does
+/// (`Request::List`): not if it is too old to know the request, or doesn't
+/// answer within `LIST_WAIT`.
+fn daemon_list(common_dir: &Path) -> Option<HashMap<String, status::Told>> {
+    let request = crate::daemon::control::Request::List;
+    match crate::daemon::control::request(common_dir, &request, Some(LIST_WAIT)) {
+        Ok(Some(report)) => Some(status::parse_list(&report)),
         Ok(None) => None,
         Err(e) => {
-            log::debug!("change counts from the mounted gitfold: {e:#}");
+            log::debug!("asking the mounted gitfold for its list: {e:#}");
             None
         }
     }
-}
-
-/// The newest modification time of the entries below `upper` (stat only, no
-/// content read): when something was last written, created or removed there.
-fn newest_in(upper: &Path) -> Option<SystemTime> {
-    let mut newest = fs::symlink_metadata(upper).and_then(|m| m.modified()).ok();
-    let mut dirs = vec![upper.to_path_buf()];
-    while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let Ok(meta) = entry.metadata() else { continue };
-            newest = newest.max(meta.modified().ok());
-            // Not into a repository held there (one entry, as for git).
-            if meta.is_dir() && entry.file_name() != ".git" {
-                dirs.push(entry.path());
-            }
-        }
-    }
-    newest
 }
 
 /// The branches `gitfold list` shows, in order, each with how deep it sits
@@ -706,6 +747,28 @@ fn rows(
     rows_under(workspaces, also.map(String::from).collect(), |b| {
         up(tree, b).map(String::from)
     })
+}
+
+/// Of `rows`, the workspaces `open` holds for and the rows they sit under,
+/// and how many workspaces that leaves out.
+fn open_rows<W>(
+    rows: Vec<(usize, String, Option<W>)>,
+    open: impl Fn(&str) -> bool,
+) -> (Vec<(usize, String, Option<W>)>, usize) {
+    // From the last: a row less deep than the last one kept is what that
+    // one sits under (the rows between are as deep as it, or deeper).
+    let (mut under, mut hidden) = (0, 0);
+    let keep = |(depth, branch, workspace): &(usize, String, Option<W>)| {
+        let keep = *depth < under || (workspace.is_some() && open(branch));
+        match keep {
+            true => under = *depth,
+            false => hidden += usize::from(workspace.is_some()),
+        }
+        keep
+    };
+    let mut rows: Vec<_> = rows.into_iter().rev().filter(keep).collect();
+    rows.reverse();
+    (rows, hidden)
 }
 
 /// `rows` by creator (`gitfold list --by-creator`): the workspaces, and the
@@ -826,7 +889,8 @@ pub struct ListArgs {
     pub counts: bool,
     /// One JSON object a line instead of the table, for tools: each branch
     /// with its parent and creator (the trees, both ways), workspace path,
-    /// base, counts (null when not known), last change and notes.
+    /// base, counts (null when not known), last change, notes, and whether
+    /// its workspace is open (every one is listed).
     #[arg(long)]
     pub json: bool,
     /// Each workspace under the one whose Claude Code session made it (a
@@ -834,6 +898,10 @@ pub struct ListArgs {
     /// under its parent.
     #[arg(long)]
     pub by_creator: bool,
+    /// Every workspace, not only those open in the mount and what they sit
+    /// under (all show anyway with nothing mounted, and with --json).
+    #[arg(short, long)]
+    pub all: bool,
 }
 
 /// The arguments of `gitfold changes`.
@@ -884,5 +952,26 @@ mod tests {
             "0s",
             "the future"
         );
+    }
+
+    #[test]
+    fn open_rows_and_what_they_sit_under() {
+        let row = |depth, branch: &str, workspace: bool| {
+            (depth, branch.to_string(), workspace.then_some(()))
+        };
+        let rows = vec![
+            row(0, "a", true),
+            row(1, "a1", false),
+            row(2, "a2", true),
+            row(1, "a3", true),
+            row(0, "b", true),
+            row(1, "b1", true),
+            row(0, "c", true),
+        ];
+        let (shown, hidden) = open_rows(rows, |b| matches!(b, "a2" | "c" | "a1"));
+        let names: Vec<&str> = shown.iter().map(|(_, b, _)| b.as_str()).collect();
+        // `a1` has no workspace: shown for `a2` under it only.
+        assert_eq!(names, ["a", "a1", "a2", "c"]);
+        assert_eq!(hidden, 3, "a3, b and b1");
     }
 }
