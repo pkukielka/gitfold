@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::LocalKey;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use gix::ObjectId;
@@ -243,6 +243,46 @@ pub struct Entry {
 /// Lists one tree level; `None` if the tree isn't in the object database
 /// (as of the last `refresh_packs`), nor in the private one.
 pub fn tree_entries(tree: ObjectId) -> Result<Option<Tree>> {
+    let started = Instant::now();
+    let read = read_tree_entries(tree);
+    TREE_READS.add(started);
+    read
+}
+
+/// What loading trees spent reading from the object database, summed over
+/// the threads reading (not the time passed): for the log of an open.
+pub struct LoadCost {
+    ns: AtomicU64,
+    n: AtomicU64,
+}
+
+/// Tree objects read (`tree_entries`).
+pub static TREE_READS: LoadCost = LoadCost::new();
+/// Object headers read for the sizes of files (`object_size`).
+pub static SIZE_READS: LoadCost = LoadCost::new();
+
+impl LoadCost {
+    const fn new() -> Self {
+        LoadCost {
+            ns: AtomicU64::new(0),
+            n: AtomicU64::new(0),
+        }
+    }
+
+    fn add(&self, started: Instant) {
+        self.ns
+            .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.n.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// (reads, the time they took) so far.
+    pub fn so_far(&self) -> (u64, Duration) {
+        let ns = self.ns.load(Ordering::Relaxed);
+        (self.n.load(Ordering::Relaxed), Duration::from_nanos(ns))
+    }
+}
+
+fn read_tree_entries(tree: ObjectId) -> Result<Option<Tree>> {
     here_or_private(|repo| {
         let Some(object) = repo.try_find_object(tree)? else {
             return Ok(None);
@@ -272,7 +312,16 @@ pub fn tree_entries(tree: ObjectId) -> Result<Option<Tree>> {
 /// isn't in the object database (as of the last `refresh_packs`), nor in the
 /// private one.
 pub fn object_size(oid: ObjectId) -> Result<Option<u64>> {
-    here_or_private(|repo| Ok(repo.try_find_header(oid)?.map(|h| h.size())))
+    // For `bench/cold-open.sh` only: what an open costs without these
+    // lookups. Every file then shows empty; not for merging.
+    static NO_SIZES: OnceLock<bool> = OnceLock::new();
+    if *NO_SIZES.get_or_init(|| std::env::var_os("GITFOLD_BENCH_NO_SIZES").is_some()) {
+        return Ok(Some(0));
+    }
+    let started = Instant::now();
+    let size = here_or_private(|repo| Ok(repo.try_find_header(oid)?.map(|h| h.size())));
+    SIZE_READS.add(started);
+    size
 }
 
 pub static BLOB_NS: AtomicU64 = AtomicU64::new(0);
