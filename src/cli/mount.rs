@@ -422,13 +422,16 @@ pub fn unmount(mountpoint: &Path) -> Result<()> {
     while crate::lock::lock(&common_dir)?.is_none() {
         let waited = started.elapsed();
         if told == 0 && waited > Duration::from_secs(2) {
-            outln!("waiting for gitfold to exit (bringing workspace bases up to date)...")?;
+            outln!(
+                "waiting for gitfold to exit (bringing workspace bases up to date, keeping the file sizes it learned)..."
+            )?;
             told = 1;
         } else if told == 1 && waited > Duration::from_secs(15) {
             outln!(
                 "still waiting: the repository is locked. The mount may still be in use in \
                  another mount namespace (a container, a sandbox), or a `gitfold remove`, \
-                 `prune` or `branch --with-changes` holds the lock. It is unmounted here; \
+                 `prune` or `branch --with-changes` holds the lock, or gitfold is still \
+                 writing the file sizes it keeps (a large file, a slow disk). It is unmounted here; \
                  Ctrl-C is safe."
             )?;
             told = 2;

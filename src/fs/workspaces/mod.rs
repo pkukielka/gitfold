@@ -458,8 +458,24 @@ impl Workspaces {
             }
             // Cheap refusals first: before loading (and fetching) its trees.
             self.refuse_open(path)?;
+            let started = Instant::now();
+            let (trees_before, sizes_before) = (git::TREE_READS.so_far(), git::SIZE_READS.so_far());
             self.preload(store, path)?;
-            self.open_workspace(store, path, true)
+            let loaded = started.elapsed();
+            let (trees, tree_time) = git::TREE_READS.since(trees_before);
+            let (sizes, size_time) = git::SIZE_READS.since(sizes_before);
+            let ino = self.open_workspace(store, path, true)?;
+            let total = started.elapsed();
+            // The reads of every load running meanwhile, other opens' too.
+            info!(
+                "workspace {path}: opened in {:.1} s: its trees loaded in {:.1} s ({trees} tree objects read in {:.1} s, {sizes} file sizes in {:.1} s, summed over the threads reading), the rest {:.1} s",
+                total.as_secs_f64(),
+                loaded.as_secs_f64(),
+                tree_time.as_secs_f64(),
+                size_time.as_secs_f64(),
+                (total - loaded).as_secs_f64(),
+            );
+            Ok(ino)
         })
     }
 

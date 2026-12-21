@@ -67,6 +67,8 @@ pub fn run(options: Options) -> Result<()> {
     std::env::set_current_dir("/")?;
     // Held until the daemon exits (see `crate::lock::mount_lock`).
     let _lock = crate::lock::mount_lock(&common_dir)?;
+    // Before anything loads a tree (a request, the first round of `follow`).
+    crate::git::sizes::collect(&common_dir);
     // Only now: while it waited for the lock, another daemon's mount may have
     // come up at this mount point, which a signal must not unmount.
     super::unmount_on_signal(mountpoint.clone());
@@ -164,6 +166,7 @@ pub fn run(options: Options) -> Result<()> {
     // Once mounted: a move runs git through the mount.
     follow::spawn(common_dir.clone(), following);
     commit_graph::spawn(common_dir.clone());
+    super::sizes::spawn();
     if let Some(name) = crate::fs::test_hang()
         && std::env::var_os("GITFOLD_TEST_HANG_SELF").is_some()
     {
@@ -179,7 +182,10 @@ pub fn run(options: Options) -> Result<()> {
     super::exiting();
     match served {
         // Unmounted: nothing changes the workspaces from here on.
-        Ok(()) => counts.leave(),
+        Ok(()) => {
+            counts.leave();
+            super::sizes::leave();
+        }
         // The connection may still be there: aborted before exiting.
         Err(_) => super::abort(),
     }

@@ -498,6 +498,7 @@ dependencies = [
  "imara-diff",
  "libc",
  "log",
+ "memmap2",
  "parking_lot",
  "rable",
  "rayon",

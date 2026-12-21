@@ -412,7 +412,43 @@ for off in core.commitGraph=false maintenance.commit-graph.auto=0 maintenance.au
 done
 }
 
+the_sizes_kept_on_disk() {
+sizes=$COMMON/gitfold/.sizes
+# File sizes the last workspace open asked the object database for.
+asked() { grep -o '[0-9]* file sizes' "$LOG" | tail -1 | cut -d' ' -f1; }
+right() { [ "$(cat "$MNT/sz/d/b.txt")" = b ] && [ "$(stat -c %s "$MNT/sz/a.txt")" = 2 ]; }
+R branch sz main
+mount_fs
+check "a workspace opens" right
+eq "its sizes asked of the object database" 3 "$(asked)"
+unmount_fs
+check "kept at unmount" test -s "$sizes"
+: >"$LOG"; mount_fs
+check "the workspace opens again, its files as they were" right
+eq "none asked for" 0 "$(asked)"
+echo new >"$MNT/sz/n.txt"; G "$MNT/sz" add n.txt; G "$MNT/sz" commit -qm new
+unmount_fs
+truncate -s -1 "$sizes"
+: >"$LOG"; mount_fs
+check "a damaged file: the workspace opens all the same" right
+check "said" grep -q "WARN.*sizes kept in .* are damaged" "$LOG"
+eq "all asked for again, the new file's too" 4 "$(asked)"
+unmount_fs
+: >"$LOG"; mount_fs
+check "written anew" right
+eq "none asked for again" 0 "$(asked)"
+unmount_fs
+# A replaced object's size isn't its id's.
+R replace "$(R rev-parse main:a.txt)" "$(echo longer | R hash-object -w --stdin)"
+: >"$LOG"; RUST_LOG=info,gitfold=debug mount_fs
+check "with replace refs the workspace opens" test -f "$MNT/sz/d/b.txt"
+check "the sizes kept aren't used" grep -q "sizes not kept on disk: the repository has replace refs" "$LOG"
+eq "all asked for" 4 "$(asked)"
+unmount_fs
+}
+
 section "background mount and unmount" background_mount_and_unmount
+section "the sizes kept on disk" the_sizes_kept_on_disk
 section "unmount: paths, odd repository names, the daemon's directory" unmount_paths_odd_repository_names_the_d
 section "names that appear later, and negative entries" names_that_appear_later_and_negative_ent
 section "many packs added while mounted" many_packs_added_while_mounted
