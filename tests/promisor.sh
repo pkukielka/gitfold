@@ -284,6 +284,21 @@ eq "the missing objects reported once" 1 "$(grep -c "objects are missing" "$LOG"
 DISTINCT=$(R ls-tree -r HEAD | awk '$2 == "blob" { print $3 }' | sort -u | wc -l)
 eq "each missing object once (a repeated subtree walked once)" "$DISTINCT" "$(grep -o "[0-9]* objects are missing" "$LOG" | cut -d" " -f1)"
 
+echo "== a size kept on disk, of an object not there any more"
+REPO=$T/kept; clone "$REPO"
+remount
+eq "a snapshot opens, its blobs fetched" "c five" "$(cat "$MNT/@HEAD/c/five" 2>&1)"
+cd /; "$BIN" unmount "$MNT" >/dev/null; wait "$PID" 2>/dev/null
+check "their sizes kept at unmount" test -s "$REPO/.git/gitfold/.sizes"
+cp "$REPO/.git/gitfold/.sizes" "$T/sizes.kept"
+# As after a repack that filters them out again.
+clone "$REPO"; mkdir -p "$REPO/.git/gitfold"; cp "$T/sizes.kept" "$REPO/.git/gitfold/.sizes"
+check "the blobs are gone" test "$(missing HEAD)" -gt 0
+remount
+eq "the snapshot opens again" "c five" "$(cat "$MNT/@HEAD/c/five" 2>&1)"
+eq "with a fetch: a size kept doesn't pass for the object" 1 "$(fetches)"
+eq "nothing of it missing after" 0 "$(missing HEAD)"
+
 cd /; "$BIN" unmount "$MNT" >/dev/null; wait "$PID" 2>/dev/null
 
 finish

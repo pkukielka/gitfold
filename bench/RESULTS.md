@@ -1231,3 +1231,30 @@ ten.
   runs' files (1.0-1.4 GiB free after each native `rg`): other data evicted native there,
   not the machine's size. In that repeat, the shared daemon's `RssAnon` was 415-489 MiB
   right after ten `rg`s.
+
+## 2026-12-21, a cold workspace open, with file sizes kept on disk
+
+`bench/cold-open.sh` (issue #122). Chromium (476k files at `HEAD`, one 63 GiB pack with a
+988 MiB multi-pack index), local NVMe, 24 CPUs, `--prewarm none`: one workspace resumed on a
+fresh mount. "cold": the repository's object files evicted from the page cache first
+(`COLD=evict`). "sizes kept": `.git/gitfold/.sizes` (12 MiB) as an earlier mount wrote it;
+"none kept": deleted first.
+
+| run | open | read from disk | tree objects read | file sizes looked up |
+|---|---|---|---|---|
+| warm, none kept | 763 ms | 0 | 45,551 | 476,169 |
+| cold, none kept | 897 ms | 2270 MiB | 45,553 | 476,179 |
+| warm, sizes kept | 762 ms | 0 | 45,552 | 0 |
+| cold, sizes kept | 875 ms | 973 MiB | 45,553 | 0 |
+
+- A cold open reads 1.3 GiB less with the sizes kept. What is left is nearly all the
+  multi-pack index: in an earlier run without the size lookups, 799 MiB of it and 36 MiB
+  of the pack (9,390 pages, the tree objects), against 296,416 pages of the pack with them.
+- The lookups are single pages scattered over the pack, about 0.6 per file. NVMe serves
+  them in 0.1-0.2 s, so the open times here barely differ; a disk bound by request rate or
+  bandwidth pays for each.
+- Opens vary by about 100 ms between runs (654-774 ms for the warm ones over four runs).
+- A size kept is used only once the pack indexes say the object is there (a load must
+  notice one that is gone). On Chromium that reads nothing more from disk, the multi-pack
+  index being read for the trees anyway, and costs a cold open 70-90 ms (849 and 877 ms
+  with the check, 782 and 795 ms without, in runs right after one another).

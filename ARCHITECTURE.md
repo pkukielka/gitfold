@@ -63,6 +63,7 @@ Non-goals for now: macOS and Windows; applying checkout filters
            .git/gitfold/.tasks/<id>/         task folders (kept after the workspace)
            .git/gitfold/.control             the daemon's control socket
            .git/gitfold/.counts              what `gitfold list` was last told, for when nothing is mounted
+           .git/gitfold/.sizes               the sizes of objects, so a tree load reads no pack for them
            .git/gitfold/.views.git/          the views' private repository (objects, view and live-tree refs)
            .git/gitfold-moves/               temporary worktrees of branch moves (git rebase)
            refs/gitfold/<id>                 keeps the workspace base from git gc
@@ -160,6 +161,7 @@ Then, per request (`fs/workspace/`):
 | `src/git/worktree.rs` | worktree registrations (snapshots, workspaces), base pin refs, git idle check |
 | `src/lock.rs` | the repository lock, held by a mounted daemon and by commands working on stored state unmounted |
 | `src/git/promisor.rs` | partial clones: fetching what a tree load misses from the promisor remotes |
+| `src/git/sizes.rs` | the sizes of objects kept on disk (`.git/gitfold/.sizes`), so a tree load reads no pack for them |
 | `src/daemon/mod.rs` | mount point checks, unmount on SIGINT/SIGTERM/SIGHUP, fusermount |
 | `src/procs.rs` | processes using a mount (from `/proc`) |
 | `src/mount_table.rs` | the mount table: where a gitfold mount is (or a repository's), its source name (the repository) |
@@ -169,6 +171,7 @@ Then, per request (`fs/workspace/`):
 | `src/daemon/follow.rs` | following without an agent: the tree walked every second, `parent B --update --auto` run as a child process |
 | `src/daemon/pauses.rs` | why following is paused, per branch, kept by the daemon for `gitfold list`: worked out by `gitfold list --paused-notes` run as a child process, when `list` asks |
 | `src/daemon/commit_graph.rs` | the repository's commit-graph kept current by `git commit-graph write`, in the background |
+| `src/daemon/sizes.rs` | when the sizes the mount learns are written: once a load is over, and at unmount |
 | `src/tree.rs` | the tree of branches: each branch's parent (branch config), the root, resolving parent names, the rules a new parent must pass (no cycle) |
 | `src/follow.rs` | moving a branch onto its parent's commits (`parent --update`, `--set`, following): its own commits, the move by git (its ref, or in its workspace through the mount), crash records, pushed commits, conflicts, landings |
 | `src/git/rebase.rs` | a branch's commits rebased by `git rebase` in a temporary worktree that checks out only the top-level files |
@@ -1402,7 +1405,8 @@ missing, and a plain
   with 41 packs took 19.3 s to find. The walk uses handles with refresh off
   (`git::with_repo_no_refresh`), after one explicit refresh (`refresh_packs`,
   so a fetch's new pack is seen): 1.3 s. A missing object is one lookup
-  (`try_find_header`, `try_find_object`). Every fetch adds a pack; the object
+  (`try_find_header`, `try_find_object`; `has_object` for a blob whose size
+  is kept on disk, `git::sizes`). Every fetch adds a pack; the object
   database's slot table is sized for many ([memory hygiene](#memory-hygiene)).
 - **The fetch's process group:** the daemon (no terminal) runs it in its own
   group, so a stall stops ssh and index-pack with it; from a terminal (`gitfold

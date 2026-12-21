@@ -8,11 +8,13 @@
 //! - `worktree`: worktree registrations, base pins, git's busy state.
 //! - `promisor`: partial clones, fetching what loads miss.
 //! - `rebase`: moving a branch without a worktree with `git rebase`.
+//! - `sizes`: the sizes of objects, kept on disk.
 
 pub mod cmd;
 pub mod index;
 pub mod promisor;
 pub mod rebase;
+pub mod sizes;
 pub mod untracked;
 pub mod worktree;
 
@@ -25,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::LocalKey;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use gix::ObjectId;
@@ -243,6 +245,52 @@ pub struct Entry {
 /// Lists one tree level; `None` if the tree isn't in the object database
 /// (as of the last `refresh_packs`), nor in the private one.
 pub fn tree_entries(tree: ObjectId) -> Result<Option<Tree>> {
+    let started = Instant::now();
+    let read = read_tree_entries(tree);
+    TREE_READS.add(started);
+    read
+}
+
+/// What loading trees spent reading from the object database, summed over
+/// the threads reading (not the time passed): for the log of an open.
+pub struct LoadCost {
+    ns: AtomicU64,
+    n: AtomicU64,
+}
+
+/// Tree objects read (`tree_entries`).
+pub static TREE_READS: LoadCost = LoadCost::new();
+/// Object headers read for the sizes of files (`object_size`).
+pub static SIZE_READS: LoadCost = LoadCost::new();
+
+impl LoadCost {
+    const fn new() -> Self {
+        LoadCost {
+            ns: AtomicU64::new(0),
+            n: AtomicU64::new(0),
+        }
+    }
+
+    fn add(&self, started: Instant) {
+        self.ns
+            .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.n.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// (reads, the time they took) so far.
+    pub fn so_far(&self) -> (u64, Duration) {
+        let ns = self.ns.load(Ordering::Relaxed);
+        (self.n.load(Ordering::Relaxed), Duration::from_nanos(ns))
+    }
+
+    /// (reads, the time they took) since `before` (a `so_far`).
+    pub fn since(&self, before: (u64, Duration)) -> (u64, Duration) {
+        let now = self.so_far();
+        (now.0 - before.0, now.1 - before.1)
+    }
+}
+
+fn read_tree_entries(tree: ObjectId) -> Result<Option<Tree>> {
     here_or_private(|repo| {
         let Some(object) = repo.try_find_object(tree)? else {
             return Ok(None);
@@ -271,8 +319,26 @@ pub fn tree_entries(tree: ObjectId) -> Result<Option<Tree>> {
 /// Uncompressed size of an object, without decompressing it; `None` if it
 /// isn't in the object database (as of the last `refresh_packs`), nor in the
 /// private one.
+///
+/// From the sizes kept on disk (`sizes`) if it is there: no read in a pack
+/// then. An object may be gone though its size is kept (a partial clone
+/// repacked with a filter, a pack lost), and a load must say so, to fetch
+/// it or to fail: whether it is there is still asked, of the pack indexes
+/// alone (on Chromium no more read from disk for it, and under 0.1 s of a
+/// cold open).
 pub fn object_size(oid: ObjectId) -> Result<Option<u64>> {
-    here_or_private(|repo| Ok(repo.try_find_header(oid)?.map(|h| h.size())))
+    if let Some(size) = sizes::get(&oid) {
+        // One lookup, there or not.
+        let there = here_or_private(|repo| Ok(repo.has_object(oid).then_some(())))?;
+        return Ok(there.map(|()| size));
+    }
+    let started = Instant::now();
+    let size = here_or_private(|repo| Ok(repo.try_find_header(oid)?.map(|h| h.size())));
+    SIZE_READS.add(started);
+    if let Ok(Some(size)) = size {
+        sizes::learned(&oid, size);
+    }
+    size
 }
 
 pub static BLOB_NS: AtomicU64 = AtomicU64::new(0);

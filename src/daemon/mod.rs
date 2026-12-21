@@ -11,6 +11,7 @@ pub mod counts;
 pub mod follow;
 pub mod pauses;
 pub mod serve;
+pub mod sizes;
 
 use std::fs;
 use std::io::ErrorKind;
