@@ -1258,3 +1258,25 @@ fresh mount. "cold": the repository's object files evicted from the page cache f
   notice one that is gone). On Chromium that reads nothing more from disk, the multi-pack
   index being read for the trees anyway, and costs a cold open 70-90 ms (849 and 877 ms
   with the check, 782 and 795 ms without, in runs right after one another).
+
+## 2026-12-21, tree loads without locks on the store's id maps
+
+2.1M-file monorepo (9 packs, 48 GB, plus a 7 GB alternate) on a network block
+device, a private copy of the object store with its own daemon (`--prewarm
+none`); workspaces resumed by `stat` of their roots, 5 at once as a terminal
+multiplexer restores tabs; cold = `echo 3 > drop_caches` before the mount.
+
+| open | 0.8.0 | 0.8.1 | this |
+|---|---:|---:|---:|
+| warm, 1 workspace | 4.1 s | 8.8 s | 1.3 s |
+| warm, 5 at once | 7.8 s | 18.4 s | 1.2 s |
+| cold, 1 workspace | 32.2 s | 11.4 s | 7.7 s |
+| cold, 5 at once | 36.1 s | 21.7 s | 10.5 s |
+
+With sizes kept on disk (0.8.1) each file's part of a load got small, and the
+loading threads waited on the one lock of each id map (tree and file), whose
+tables were rehashed under it as they grew, and on `AppendVec`'s push mutex:
+~25% of a warm open's samples in parking_lot's slow paths. Reserving the
+tables' room up front instead (no rehash, still one lock) gave 8.1 s / 16.4 s
+warm; 64 sharded locks 4.2 s / 4.8 s, still 13.6% in lock slow paths. What is
+left of a cold open is reading ~4 GB of tree objects.

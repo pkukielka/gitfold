@@ -3,17 +3,17 @@
 //! Elements live in buckets that double in size and never move, so a
 //! reference stays valid while more is pushed. A push writes its element,
 //! then publishes the new length (Release); a read checks the index against
-//! the length (Acquire), so it only ever sees whole elements. Pushes are
-//! serialized by a mutex of the vector's own (uncontended in the store, which
-//! pushes under its id map's write lock anyway). Unlike a vector with a flag per
+//! the length (Acquire), so it only ever sees whole elements. Pushes take no
+//! lock: each takes its index from a counter, writes its element, and
+//! publishes the length in index order, waiting for the pushes before it to
+//! publish theirs (a few instructions, unless one is preempted). The store's
+//! loads push from many threads at once. Unlike a vector with a flag per
 //! slot (`boxcar`), elements keep their own size: the store's file records
 //! stay 32 bytes, not 40. A long walk reads through a `View`, which loads the
 //! length and the buckets once.
 
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
-
-use parking_lot::Mutex;
 
 /// Elements in the first bucket (log2); bucket `b` holds `FIRST << b`.
 const SHIFT: u32 = 10;
@@ -23,8 +23,30 @@ const BUCKETS: usize = (usize::BITS - SHIFT) as usize;
 
 pub struct AppendVec<T> {
     buckets: [AtomicPtr<T>; BUCKETS],
-    len: AtomicUsize,
-    push: Mutex<()>,
+    /// Elements written and readable.
+    len: Padded<AtomicUsize>,
+    /// Indices taken by pushes: those from `len` up to it are reserved, maybe
+    /// written, not yet published. On a cache line of its own: every lookup
+    /// reads `len`, and pushes keep writing this.
+    taken: Padded<AtomicUsize>,
+}
+
+/// A value on cache lines of its own (128 bytes: adjacent-line prefetch).
+#[repr(align(128))]
+#[derive(Default)]
+struct Padded<T>(T);
+
+impl<T> std::ops::Deref for Padded<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for Padded<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
 }
 
 // Safety: elements are shared between threads by reference (`T: Sync`) and
@@ -48,8 +70,8 @@ impl<T> Default for AppendVec<T> {
         assert!(size_of::<T>() > 0, "AppendVec of a zero-sized type");
         AppendVec {
             buckets: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
-            len: AtomicUsize::new(0),
-            push: Mutex::new(()),
+            len: Padded(AtomicUsize::new(0)),
+            taken: Padded(AtomicUsize::new(0)),
         }
     }
 }
@@ -57,25 +79,49 @@ impl<T> Default for AppendVec<T> {
 impl<T> AppendVec<T> {
     /// Appends `value`; its index.
     pub fn push(&self, value: T) -> usize {
-        let _one = self.push.lock();
-        let i = self.len.load(Ordering::Relaxed);
+        let i = self.taken.fetch_add(1, Ordering::Relaxed);
         let (bucket, offset) = locate(i);
-        let mut base = self.buckets[bucket].load(Ordering::Relaxed);
-        if base.is_null() {
-            let layout = layout::<T>(bucket);
-            // Safety: the layout has a non-zero size (`T` isn't zero-sized).
-            base = unsafe { alloc(layout) }.cast();
-            if base.is_null() {
-                handle_alloc_error(layout);
-            }
-            // Readers reach it only through `len`, published below.
-            self.buckets[bucket].store(base, Ordering::Relaxed);
-        }
-        // Safety: `offset` is within the bucket, and slot `i` is past `len`,
-        // so no reader looks at it until the store below.
+        let base = self.bucket(bucket);
+        // Safety: `offset` is within the bucket, slot `i` is this push's
+        // alone, and past `len`, so no reader looks at it until it is published.
         unsafe { base.add(offset).write(value) };
+        // In index order: a reader below `len` sees only whole elements.
+        let mut spins = 0..64;
+        while self.len.load(Ordering::Acquire) != i {
+            match spins.next() {
+                Some(_) => std::hint::spin_loop(),
+                None => std::thread::yield_now(), // the push before is preempted
+            }
+        }
         self.len.store(i + 1, Ordering::Release);
         i
+    }
+
+    /// Bucket `b`, allocated by whichever push needs it first.
+    fn bucket(&self, b: usize) -> *mut T {
+        let base = self.buckets[b].load(Ordering::Acquire);
+        if !base.is_null() {
+            return base;
+        }
+        let layout = layout::<T>(b);
+        // Safety: the layout has a non-zero size (`T` isn't zero-sized).
+        let new: *mut T = unsafe { alloc(layout) }.cast();
+        if new.is_null() {
+            handle_alloc_error(layout);
+        }
+        match self.buckets[b].compare_exchange(
+            std::ptr::null_mut(),
+            new,
+            Ordering::Release,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => new,
+            Err(other) => {
+                // Safety: `new` was never shared.
+                unsafe { dealloc(new.cast(), layout) };
+                other
+            }
+        }
     }
 
     pub fn get(&self, i: usize) -> Option<&T> {
@@ -206,6 +252,38 @@ mod tests {
                 v.push(Box::new(i as u64 * 3));
             }
         });
+    }
+
+    /// Pushes from many threads at once: each index once, each element whole,
+    /// readers never past what is written.
+    #[test]
+    fn pushes_race_pushes() {
+        let v: AppendVec<Box<(usize, u64)>> = AppendVec::default();
+        let (threads, each) = (8, 20 * FIRST);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while v.len() < threads * each {
+                    let view = v.view();
+                    for i in (0..view.len()).step_by(89) {
+                        let (t, k) = *view[i];
+                        assert!(t < threads && k < each as u64);
+                    }
+                }
+            });
+            for t in 0..threads {
+                let v = &v;
+                s.spawn(move || {
+                    for k in 0..each {
+                        let i = v.push(Box::new((t, k as u64)));
+                        assert_eq!(*v[i], (t, k as u64));
+                    }
+                });
+            }
+        });
+        let mut seen: Vec<(usize, u64)> = v.view().iter().map(|b| **b).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), threads * each, "every push kept, once");
     }
 
     /// Every element pushed is dropped once, with the vector.

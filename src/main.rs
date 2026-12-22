@@ -8,6 +8,7 @@ mod follow;
 mod fs;
 mod fsutil;
 mod git;
+mod idmap;
 mod inode;
 mod inotify;
 mod lock;
