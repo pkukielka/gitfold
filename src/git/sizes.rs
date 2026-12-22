@@ -394,6 +394,21 @@ pub fn learned(oid: &ObjectId, size: u64) {
     }
 }
 
+/// About how many files a full tree load meets, to make room for them at
+/// once: the sizes kept, in the mounted gitfold (other processes load little,
+/// and the store grows as needed), if it read them already; capped, as the
+/// file holds sizes of every revision asked about.
+pub fn expected_files() -> usize {
+    if !COLLECTING.load(Ordering::Relaxed) {
+        return 0;
+    }
+    let kept = asked().and_then(|s| s.table.read().as_ref().map(|t| t.count));
+    kept.unwrap_or(0).min(EXPECTED_MAX)
+}
+
+/// The most files `expected_files` makes room for at once.
+const EXPECTED_MAX: usize = 4_000_000;
+
 /// From now on this process collects the sizes it learns, to `save` them:
 /// the mounted gitfold of the repository with common directory
 /// `common_dir`, holding its mount lock. The others only read the file

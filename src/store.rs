@@ -10,15 +10,14 @@ use std::sync::atomic::Ordering as AtomicOrdering;
 
 use anyhow::Result;
 use gix::ObjectId;
-use gix::hashtable::hash_table::HashTable;
 use gix::objs::tree::EntryKind;
-use parking_lot::RwLock;
 use rayon::prelude::*;
 
 use crate::append::{AppendVec, View};
 use crate::git;
 use crate::git::index::IndexWriter;
 use crate::git::promisor;
+use crate::idmap::IdMap;
 use crate::inode;
 
 /// Tree id of an empty table, used for submodules.
@@ -130,20 +129,42 @@ impl DirRec {
 }
 
 /// Object ids are uniformly distributed, so their first bytes are a good hash.
-fn file_hash(oid: &ObjectId, kind: EntryKind) -> u64 {
+fn oid_hash(oid: &ObjectId) -> u64 {
     let bytes: [u8; 8] = oid.as_bytes()[..8]
         .try_into()
         .expect("object ids are 20 bytes");
-    u64::from_ne_bytes(bytes) ^ kind as u64
+    u64::from_ne_bytes(bytes)
+}
+
+fn file_hash(oid: &ObjectId, kind: EntryKind) -> u64 {
+    oid_hash(oid) ^ kind as u64
 }
 
 /// The store's tables and file records are append-only: reads take no lock, so
 /// a lookup never waits behind a tree load, nor a load behind a long walk
-/// (`write_index`, `dir_table`). Only the maps from object ids to ids are
-/// locked, and pushes happen under their write lock.
+/// (`write_index`, `dir_table`). The maps from object ids to ids take no lock
+/// either (`IdMap`): a tree load adds to them from many threads at once. A key
+/// has one id; two threads adding it at once may both push a record, and the
+/// loser's is never looked up.
 struct Trees {
     tables: AppendVec<TreeTable>,
-    ids: RwLock<gix::hashtable::HashMap<ObjectId, u32>>,
+    ids: IdMap,
+}
+
+impl Trees {
+    fn find(&self, oid: &ObjectId) -> Option<u32> {
+        // The real empty tree object is the built-in table: never stored twice.
+        if *oid == self.tables[EMPTY_TREE as usize].oid {
+            return Some(EMPTY_TREE);
+        }
+        self.ids
+            .find(oid_hash(oid), |id| self.tables[id as usize].oid == *oid)
+    }
+}
+
+/// How many trees a full load meets, about: a third as many as files.
+fn trees_expected() -> usize {
+    git::sizes::expected_files() / 3
 }
 
 /// What one `load_tree` found missing.
@@ -163,31 +184,19 @@ impl Gaps {
     }
 }
 
-#[derive(Default)]
 struct Files {
     recs: AppendVec<FileRec>,
     /// Indices into `recs`, hashed and compared through `recs`, so each slot is
     /// only 4 bytes (keying by (ObjectId, EntryKind) cost ~35 MB for chromium).
-    ids: RwLock<HashTable<u32>>,
+    ids: IdMap,
 }
 
-impl Files {
-    fn rec(&self, id: u32) -> &FileRec {
-        &self.recs[id as usize]
-    }
-
-    fn find(
-        &self,
-        ids: &HashTable<u32>,
-        hash: u64,
-        oid: &ObjectId,
-        kind: EntryKind,
-    ) -> Option<u32> {
-        ids.find(hash, |&id| {
-            let f = self.rec(id);
-            f.oid == *oid && f.kind == kind
-        })
-        .copied()
+impl Default for Files {
+    fn default() -> Self {
+        Files {
+            recs: AppendVec::default(),
+            ids: IdMap::new(git::sizes::expected_files),
+        }
     }
 }
 
@@ -207,8 +216,7 @@ impl Default for Store {
         let oid = ObjectId::empty_tree(gix::hash::Kind::Sha1);
         let trees = Trees {
             tables: AppendVec::default(),
-            // The real empty tree object is the same table; avoids storing it twice.
-            ids: RwLock::new([(oid, EMPTY_TREE)].into_iter().collect()),
+            ids: IdMap::new(trees_expected),
         };
         let empty = trees.tables.push(TreeTable {
             entries: Box::new([]),
@@ -255,7 +263,7 @@ impl Store {
     /// `git::Missing` listing all of them, so one fetch can bring them; a tree
     /// that isn't complete is never stored.
     pub fn load_tree_local(&self, oid: ObjectId) -> Result<u32> {
-        if let Some(&id) = self.trees.ids.read().get(&oid) {
+        if let Some(id) = self.trees.find(&oid) {
             return Ok(id);
         }
         // Once per load, not once per missing object (see `with_repo_no_refresh`).
@@ -274,7 +282,7 @@ impl Store {
     /// are then recorded in `gaps`, and the incomplete trees too, so a subtree
     /// that appears at many paths is walked once.
     fn walk_tree(&self, oid: ObjectId, gaps: &Gaps) -> Result<Option<u32>> {
-        if let Some(&id) = self.trees.ids.read().get(&oid) {
+        if let Some(id) = self.trees.find(&oid) {
             return Ok(Some(id));
         }
         if gaps.any.load(AtomicOrdering::Relaxed) && gaps.trees.lock().contains(&oid) {
@@ -352,12 +360,11 @@ impl Store {
             canonical,
         };
 
-        let mut ids = self.trees.ids.write();
-        if let Some(&id) = ids.get(&oid) {
-            return Ok(Some(id)); // decoded concurrently by another thread
-        }
-        let id = self.trees.tables.push(table) as u32;
-        ids.insert(oid, id);
+        let id = self.trees.ids.find_or_insert(
+            oid_hash(&oid),
+            |id| self.trees.tables[id as usize].oid == oid,
+            || self.trees.tables.push(table) as u32,
+        );
         Ok(Some(id))
     }
 
@@ -365,7 +372,11 @@ impl Store {
     /// isn't in the object database.
     fn file_id(&self, oid: ObjectId, kind: EntryKind) -> Result<Option<u32>> {
         let hash = file_hash(&oid, kind);
-        if let Some(id) = self.files.find(&self.files.ids.read(), hash, &oid, kind) {
+        let is = |id: u32| {
+            let f = &self.files.recs[id as usize];
+            f.oid == oid && f.kind == kind
+        };
+        if let Some(id) = self.files.ids.find(hash, is) {
             return Ok(Some(id));
         }
         // Gitlink commits usually are not in this repository's object database.
@@ -377,16 +388,8 @@ impl Store {
             };
             size
         };
-        let mut ids = self.files.ids.write();
-        if let Some(id) = self.files.find(&ids, hash, &oid, kind) {
-            return Ok(Some(id)); // added concurrently by another thread
-        }
-        let id = self.files.recs.push(FileRec { oid, size, kind }) as u32;
-        // A growing table rehashes every id, under the lock: without atomics.
-        let recs = self.files.recs.view();
-        ids.insert_unique(hash, id, |&id| {
-            let f = &recs[id as usize];
-            file_hash(&f.oid, f.kind)
+        let id = self.files.ids.find_or_insert(hash, is, || {
+            self.files.recs.push(FileRec { oid, size, kind }) as u32
         });
         Ok(Some(id))
     }
@@ -538,8 +541,8 @@ mod tests {
         commit(parent, &files)
     }
 
-    /// Trees load on several threads at once, each shared subtree stored
-    /// once, while readers walk what is stored: reads take no lock, so they
+    /// Trees load on several threads at once, each shared subtree given one
+    /// id, while readers walk what is stored: reads take no lock, so they
     /// must only ever see complete tables. Whether reads overlap the pushes
     /// is up to the scheduler (`append::tests` races reads with pushes alone).
     #[test]
@@ -588,7 +591,7 @@ mod tests {
         let ids: Vec<u32> = ids.into_iter().map(|id| id.unwrap()).collect();
         // Each root loaded twice, concurrently: one id each time.
         assert_eq!(ids[..16], ids[16..]);
-        // The shared subtree is stored once, under its object id.
+        // The shared subtree has one id, under its object id.
         let shared_dirs: Vec<u32> = ids[..16]
             .iter()
             .map(|&root| match store.entry_at(root, b"store-race/shared") {
@@ -597,8 +600,10 @@ mod tests {
             })
             .collect();
         assert!(shared_dirs.iter().all(|&id| id == shared_dirs[0]));
-        for (id, table) in store.trees.tables.view().iter().enumerate() {
-            assert_eq!(store.trees.ids.read().get(&table.oid), Some(&(id as u32)));
+        for table in store.trees.tables.view().iter() {
+            // A table a lost race pushed isn't looked up: its tree is another's.
+            let found = store.trees.find(&table.oid).expect("every tree found");
+            assert_eq!(store.tree(found).oid, table.oid);
         }
     }
 }

@@ -451,16 +451,21 @@ about 0.66 s on 24 threads (6.6 GB/s, `gitfold bench-read`).
 
 **What:** `store.rs` decodes each git tree once into a `TreeTable` (16-byte
 entries plus one name buffer, in tree order), keyed by tree id, and gives each
-distinct (blob, mode) a file id. File ids live in a hashbrown `HashTable<u32>`
-that stores only the ids; hashing and equality look up the (object id, kind)
-record by id, and the first 8 bytes of the (random) object id serve as the hash.
+distinct (blob, mode) a file id. Tree and file ids live in `idmap::IdMap`s
+that store only the ids; equality looks up the record by id, and the first 8
+bytes of the (random) object id serve as the hash.
 
 Tables and file records are append-only vectors (`append::AppendVec`), so
 reading them by id (`Store::tree`, `Store::file`, as every lookup does) takes
 no lock, and a long walk over the store, such as `write_index` (70-350 ms on
-Chromium) or `dir_table`, holds none. Only the maps from object ids to ids are
-locked, each held for one lookup or insert. A load that needs an id waits at
-most for another load's insert, which may grow the map.
+Chromium) or `dir_table`, holds none. The maps from object ids to ids take no
+lock either: a slot is one atomic `u32`, an insert claims it by compare-and-swap,
+and a full probe moves to a larger level, so nothing ever moves. A push takes
+its index from a counter and publishes in index order. A tree load adds
+millions of ids from many threads at once; with one lock (and a table rehashed
+under it as it grew) they waited on each other: on a 2.1M-file repository a
+warm open took 8.8 s, 1.1 s without. A key has one id; two threads adding it
+at once may both push a record, and the loser's is never looked up.
 
 **Why:** snapshots of nearby commits share almost everything. Chromium commits
 ~6.5 days apart share 81% of trees and 96% of files; ~22 hours apart, over 99%.
