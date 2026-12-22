@@ -218,7 +218,7 @@ built_on ui api
 # git making a live tree takes 2 s: the wake is slow.
 mkdir "$T/slow"
 printf '#!/bin/sh\ncase " $* " in *" add -A "*) sleep 2 ;; esac\nexec %s "$@"\n' \
-    "$(command -v git)" >"$T/slow/git"
+    "$(git --exec-path)/git" >"$T/slow/git"
 chmod +x "$T/slow/git"
 # One request thread: a request waiting for the wake there would leave none
 # for git, which reads the workspace through the mount.
@@ -243,7 +243,7 @@ for b in ui web db; do commit_on "$b" api "$b.txt=$b"; built_on "$b" api; done
 # take 6 s, past the 5 s the first access waits.
 mkdir "$T/slow"
 printf '#!/bin/sh\ncase " $* " in *" add -A "*) sleep 2 ;; esac\nexec %s "$@"\n' \
-    "$(command -v git)" >"$T/slow/git"
+    "$(git --exec-path)/git" >"$T/slow/git"
 chmod +x "$T/slow/git"
 PATH=$T/slow:$PATH mount_fs
 for b in ui web db; do echo "$b: edited" >"$MNT/$b/$b.txt"; done
